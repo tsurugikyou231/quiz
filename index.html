@@ -1,0 +1,632 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="theme-color" content="#0f172a" />
+  <title>G検定 500問 4択演習アプリ</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --surface: #1e293b;
+      --surface-2: #273549;
+      --border: #334155;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --accent: #3b82f6;
+      --accent-hover: #2563eb;
+      --lv1: #ef4444;
+      --lv2: #f59e0b;
+      --lv3: #38bdf8;
+      --lv4: #10b981;
+    }
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Hiragino Sans", "Noto Sans JP", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      padding-bottom: 84px;
+      line-height: 1.55;
+    }
+    header {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      background: rgba(15, 23, 42, 0.94);
+      backdrop-filter: blur(8px);
+      border-bottom: 1px solid var(--border);
+      padding: 10px 14px;
+    }
+    .header-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      max-width: 760px;
+      margin: 0 auto;
+    }
+    h1 { font-size: 1rem; margin: 0; font-weight: 700; }
+    .badge-status {
+      font-size: 0.72rem;
+      color: var(--muted);
+      background: var(--surface);
+      padding: 3px 8px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      white-space: nowrap;
+    }
+    main {
+      max-width: 760px;
+      margin: 0 auto;
+      padding: 12px 14px;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 14px;
+      margin-bottom: 12px;
+    }
+    .controls {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+    select, button {
+      font-family: inherit;
+      color: var(--text);
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      padding: 10px 12px;
+      font-size: 0.9rem;
+    }
+    button { cursor: pointer; font-weight: 600; }
+    button:active { transform: scale(0.99); }
+    button.primary { background: var(--accent); border-color: var(--accent); }
+    button.primary:hover { background: var(--accent-hover); }
+    .toggle-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      font-size: 0.82rem;
+      color: var(--muted);
+      flex-wrap: wrap;
+    }
+    .q-meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      align-items: center;
+      margin-bottom: 8px;
+      font-size: 0.78rem;
+    }
+    .pill {
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-weight: 700;
+      font-size: 0.74rem;
+    }
+    .lv1 { background: rgba(239,68,68,0.18); color: #fca5a5; border: 1px solid rgba(239,68,68,0.45); }
+    .lv2 { background: rgba(245,158,11,0.18); color: #fcd34d; border: 1px solid rgba(245,158,11,0.45); }
+    .lv3 { background: rgba(56,189,248,0.18); color: #7dd3fc; border: 1px solid rgba(56,189,248,0.45); }
+    .lv4 { background: rgba(16,185,129,0.18); color: #6ee7b7; border: 1px solid rgba(16,185,129,0.45); }
+    .q-text {
+      font-size: 1.02rem;
+      font-weight: 600;
+      margin: 6px 0 12px;
+    }
+    .options {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .opt-btn {
+      width: 100%;
+      text-align: left;
+      padding: 13px 14px;
+      border-radius: 12px;
+      background: var(--surface-2);
+      border: 1.5px solid var(--border);
+      display: flex;
+      gap: 10px;
+      align-items: flex-start;
+      font-size: 0.94rem;
+    }
+    .opt-key {
+      font-weight: 700;
+      color: var(--accent);
+      flex-shrink: 0;
+    }
+    .opt-btn.correct {
+      background: rgba(16, 185, 129, 0.18);
+      border-color: var(--lv4);
+    }
+    .opt-btn.wrong {
+      background: rgba(239, 68, 68, 0.18);
+      border-color: var(--lv1);
+    }
+    .explanation {
+      margin-top: 12px;
+      padding: 12px;
+      border-radius: 10px;
+      background: rgba(15, 23, 42, 0.7);
+      border: 1px solid var(--border);
+      font-size: 0.88rem;
+      display: none;
+    }
+    .explanation.show { display: block; }
+    .nav-actions {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+      margin-top: 12px;
+    }
+    .hist-dots {
+      display: inline-flex;
+      gap: 3px;
+      align-items: center;
+      font-size: 0.76rem;
+      color: var(--muted);
+    }
+    .dot {
+      display: inline-flex;
+      width: 18px;
+      height: 18px;
+      border-radius: 50%;
+      align-items: center;
+      justify-content: center;
+      font-size: 0.7rem;
+      font-weight: 700;
+    }
+    .dot.o { background: rgba(16,185,129,0.25); color: #6ee7b7; }
+    .dot.x { background: rgba(239,68,68,0.25); color: #fca5a5; }
+    .stats-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+    .stat-box {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px;
+    }
+    .stat-num { font-size: 1.25rem; font-weight: 700; }
+    .stat-label { font-size: 0.76rem; color: var(--muted); }
+    .cat-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 10px 0;
+      border-bottom: 1px solid var(--border);
+      gap: 8px;
+      font-size: 0.86rem;
+    }
+    .cat-row:last-child { border-bottom: none; }
+    .bottom-nav {
+      position: fixed;
+      left: 0; right: 0; bottom: 0;
+      background: rgba(15, 23, 42, 0.96);
+      border-top: 1px solid var(--border);
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      z-index: 30;
+    }
+    .bottom-nav button {
+      border: none;
+      border-radius: 0;
+      background: transparent;
+      padding: 12px 6px;
+      font-size: 0.82rem;
+      color: var(--muted);
+    }
+    .bottom-nav button.active {
+      color: var(--text);
+      border-top: 2px solid var(--accent);
+      background: rgba(59, 130, 246, 0.08);
+    }
+    .hidden { display: none !important; }
+    textarea {
+      width: 100%;
+      min-height: 110px;
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px;
+      font-size: 0.8rem;
+      font-family: monospace;
+    }
+    .btn-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="header-top">
+      <h1>G検定 500問 演習</h1>
+      <span class="badge-status" id="headerStats">読込中...</span>
+    </div>
+  </header>
+
+  <main>
+    <section id="tab-quiz">
+      <div class="card">
+        <div class="controls">
+          <select id="categorySelect" aria-label="カテゴリ選択"></select>
+          <select id="levelSelect" aria-label="習熟度フィルタ">
+            <option value="ALL">習熟度：すべて</option>
+            <option value="LV1">Lv.1 要復習</option>
+            <option value="LV2">Lv.2 定着中</option>
+            <option value="LV3">Lv.3 あと少し</option>
+            <option value="LV4">Lv.4 習得済み</option>
+          </select>
+        </div>
+        <div class="toggle-row">
+          <label><input type="checkbox" id="shuffleOptions" checked /> 選択肢シャッフル</label>
+          <span id="filterCount">0問</span>
+        </div>
+      </div>
+
+      <div class="card" id="quizCard">
+        <div class="q-meta">
+          <span class="pill lv1" id="qLevelBadge">Lv.1 要復習</span>
+          <span id="qCategory" style="color:var(--muted);"></span>
+          <span id="qAccuracy" style="margin-left:auto;color:var(--muted);">正答率 - (0/0)</span>
+        </div>
+        <div class="hist-dots" id="qHistoryDots"></div>
+        <div class="q-text" id="qText">問題を読み込んでいます...</div>
+        <div class="options" id="optionsBox"></div>
+        <div class="explanation" id="explanationBox"></div>
+        <div class="nav-actions">
+          <button id="prevBtn">← 前へ</button>
+          <button class="primary" id="nextBtn">次へ →</button>
+        </div>
+      </div>
+    </section>
+
+    <section id="tab-stats" class="hidden">
+      <div class="card">
+        <h2 style="font-size:1rem;margin:0 0 10px;">全体サマリー</h2>
+        <div class="stats-grid" id="overallStats"></div>
+      </div>
+      <div class="card">
+        <h2 style="font-size:1rem;margin:0 0 6px;">カテゴリ別進捗（全11カテゴリ）</h2>
+        <div id="categoryStats"></div>
+      </div>
+    </section>
+
+    <section id="tab-manage" class="hidden">
+      <div class="card">
+        <h2 style="font-size:1rem;margin:0 0 8px;">データ・履歴管理</h2>
+        <p style="font-size:0.84rem;color:var(--muted);margin:0 0 10px;">
+          問題データは <code>./questions_500.json</code> を読み込み、直近3回履歴・総合正答率はブラウザの <code>localStorage</code> に保存されます。
+        </p>
+        <div class="btn-row">
+          <button id="reloadJsonBtn">questions_500.json 再読込</button>
+          <button id="exportJsonBtn">履歴JSONエクスポート</button>
+          <button id="resetHistoryBtn" style="border-color:rgba(239,68,68,0.5);color:#fca5a5;">履歴を全リセット</button>
+        </div>
+        <div style="margin-top:12px;">
+          <label style="font-size:0.82rem;color:var(--muted);display:block;margin-bottom:6px;">履歴JSONインポート / バックアップ表示</label>
+          <textarea id="backupArea" placeholder="ここにエクスポートしたJSONを貼り付けて復元できます"></textarea>
+          <div class="btn-row">
+            <button class="primary" id="importJsonBtn">JSONから履歴復元</button>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <nav class="bottom-nav">
+    <button class="active" data-tab="quiz">演習</button>
+    <button data-tab="stats">集計</button>
+    <button data-tab="manage">管理</button>
+  </nav>
+
+  <script>
+    const STORAGE_KEY_HISTORY = "gkentei_500_history_v1";
+    const STORAGE_KEY_QUESTIONS = "gkentei_500_questions_cache_v1";
+
+    let questions = [];
+    let historyMap = {}; // id -> { attempts: number, correct: number, recent3: boolean[] }
+    let filtered = [];
+    let currentIdx = 0;
+    let answeredCurrent = false;
+    let currentOptionOrder = [];
+
+    function loadHistory() {
+      try {
+        const raw = localStorage.getItem(STORAGE_KEY_HISTORY);
+        historyMap = raw ? JSON.parse(raw) : {};
+      } catch {
+        historyMap = {};
+      }
+    }
+
+    function saveHistory() {
+      localStorage.setItem(STORAGE_KEY_HISTORY, JSON.stringify(historyMap));
+    }
+
+    function getQHist(id) {
+      const h = historyMap[id];
+      if (!h) return { attempts: 0, correct: 0, recent3: [] };
+      return {
+        attempts: Number(h.attempts || 0),
+        correct: Number(h.correct || 0),
+        recent3: Array.isArray(h.recent3) ? h.recent3.slice(-3) : []
+      };
+    }
+
+    // 直近3回（3回未満の未回答は「間違い(false)」扱い）で4段階判定
+    function getMasteryLevel(h) {
+      const r = h.recent3;
+      const n = r.length;
+      const last1 = n >= 1 ? r[n - 1] : false;
+      const last2 = n >= 2 ? r[n - 2] : false;
+      const last3 = n >= 3 ? r[n - 3] : false;
+
+      if (!last1) return { code: "LV1", label: "Lv.1 要復習", cls: "lv1" };
+      if (last1 && !last2) return { code: "LV2", label: "Lv.2 定着中", cls: "lv2" };
+      if (last1 && last2 && !last3) return { code: "LV3", label: "Lv.3 あと少し", cls: "lv3" };
+      return { code: "LV4", label: "Lv.4 習得済み", cls: "lv4" };
+    }
+
+    async function initQuestions(forceReload = false) {
+      loadHistory();
+      if (!forceReload) {
+        try {
+          const cached = localStorage.getItem(STORAGE_KEY_QUESTIONS);
+          if (cached) {
+            const parsed = JSON.parse(cached);
+            if (Array.isArray(parsed) && parsed.length > 0) {
+              questions = parsed;
+            }
+          }
+        } catch {}
+      }
+
+      try {
+        const res = await fetch("./questions_500.json", { cache: "no-store" });
+        if (!res.ok) throw new Error("HTTP " + res.status);
+        const data = await res.json();
+        if (Array.isArray(data) && data.length > 0) {
+          questions = data;
+          localStorage.setItem(STORAGE_KEY_QUESTIONS, JSON.stringify(data));
+        }
+      } catch (err) {
+        if (questions.length === 0) {
+          document.getElementById("qText").textContent =
+            "questions_500.json の読み込みに失敗しました。GitHub Pagesの同一フォルダに配置されているか確認してください。";
+          return;
+        }
+      }
+
+      populateCategories();
+      applyFilters();
+      updateHeaderStats();
+    }
+
+    function populateCategories() {
+      const sel = document.getElementById("categorySelect");
+      const prev = sel.value;
+      const cats = [...new Set(questions.map(q => q.category))];
+      sel.innerHTML = `<option value="ALL">カテゴリ：すべて (${questions.length}問)</option>` +
+        cats.map(c => {
+          const cnt = questions.filter(q => q.category === c).length;
+          return `<option value="${escapeHtml(c)}">${escapeHtml(c)} (${cnt})</option>`;
+        }).join("");
+      if ([...sel.options].some(o => o.value === prev)) sel.value = prev;
+    }
+
+    function applyFilters() {
+      const cat = document.getElementById("categorySelect").value;
+      const lv = document.getElementById("levelSelect").value;
+      filtered = questions.filter(q => {
+        if (cat !== "ALL" && q.category !== cat) return false;
+        if (lv !== "ALL") {
+          const m = getMasteryLevel(getQHist(q.id));
+          if (m.code !== lv) return false;
+        }
+        return true;
+      });
+      currentIdx = 0;
+      document.getElementById("filterCount").textContent = `${filtered.length}問ヒット`;
+      renderQuestion();
+    }
+
+    function renderQuestion() {
+      const q = filtered[currentIdx];
+      const box = document.getElementById("optionsBox");
+      const exp = document.getElementById("explanationBox");
+      exp.classList.remove("show");
+      exp.textContent = "";
+      answeredCurrent = false;
+
+      if (!q) {
+        document.getElementById("qText").textContent = "条件に一致する問題がありません。";
+        box.innerHTML = "";
+        return;
+      }
+
+      const h = getQHist(q.id);
+      const m = getMasteryLevel(h);
+      const badge = document.getElementById("qLevelBadge");
+      badge.className = `pill ${m.cls}`;
+      badge.textContent = m.label;
+      document.getElementById("qCategory").textContent = `#${q.id} ${q.category} (${currentIdx + 1}/${filtered.length})`;
+      const rate = h.attempts > 0 ? `${Math.round((h.correct / h.attempts) * 100)}%` : "-";
+      document.getElementById("qAccuracy").textContent = `正答率 ${rate} (${h.correct}/${h.attempts})`;
+
+      // 直近3回ドット（左から3回前→直近、不足分は×扱い）
+      const padded = Array(Math.max(0, 3 - h.recent3.length)).fill(false).concat(h.recent3);
+      document.getElementById("qHistoryDots").innerHTML =
+        `直近3回(未回答=×): ` +
+        padded.map(v => `<span class="dot ${v ? "o" : "x"}">${v ? "○" : "×"}</span>`).join("");
+
+      document.getElementById("qText").textContent = q.question;
+
+      const keys = ["A", "B", "C", "D"];
+      let indices = [0, 1, 2, 3];
+      if (document.getElementById("shuffleOptions").checked) {
+        for (let i = indices.length - 1; i > 0; i--) {
+          const j = Math.floor(Math.random() * (i + 1));
+          [indices[i], indices[j]] = [indices[j], indices[i]];
+        }
+      }
+      currentOptionOrder = indices;
+
+      box.innerHTML = "";
+      indices.forEach((origIdx, dispIdx) => {
+        const btn = document.createElement("button");
+        btn.className = "opt-btn";
+        btn.dataset.origKey = keys[origIdx];
+        btn.innerHTML = `<span class="opt-key">${keys[dispIdx]}.</span><span>${escapeHtml(q.options[origIdx])}</span>`;
+        btn.addEventListener("click", () => handleAnswer(keys[origIdx], btn));
+        box.appendChild(btn);
+      });
+    }
+
+    function handleAnswer(chosenKey, clickedBtn) {
+      if (answeredCurrent) return;
+      answeredCurrent = true;
+      const q = filtered[currentIdx];
+      const isCorrect = chosenKey === q.answer;
+
+      const prev = getQHist(q.id);
+      const nextRecent3 = [...prev.recent3, isCorrect].slice(-3);
+      historyMap[q.id] = {
+        attempts: prev.attempts + 1,
+        correct: prev.correct + (isCorrect ? 1 : 0),
+        recent3: nextRecent3
+      };
+      saveHistory();
+
+      document.querySelectorAll(".opt-btn").forEach(btn => {
+        const k = btn.dataset.origKey;
+        if (k === q.answer) btn.classList.add("correct");
+        else if (btn === clickedBtn && !isCorrect) btn.classList.add("wrong");
+        btn.disabled = true;
+      });
+
+      const exp = document.getElementById("explanationBox");
+      exp.innerHTML = `<strong>${isCorrect ? "○ 正解！" : "× 不正解（正解: " + q.answer + "）"}</strong><br>${escapeHtml(q.explanation || "")}`;
+      exp.classList.add("show");
+      updateHeaderStats();
+    }
+
+    function updateHeaderStats() {
+      let totalAttempts = 0, totalCorrect = 0, lv4Count = 0;
+      questions.forEach(q => {
+        const h = getQHist(q.id);
+        totalAttempts += h.attempts;
+        totalCorrect += h.correct;
+        if (getMasteryLevel(h).code === "LV4") lv4Count++;
+      });
+      const rate = totalAttempts > 0 ? ((totalCorrect / totalAttempts) * 100).toFixed(1) + "%" : "-";
+      document.getElementById("headerStats").textContent = `正答率 ${rate} | Lv.4 ${lv4Count}/${questions.length}`;
+    }
+
+    function renderStats() {
+      const counts = { LV1: 0, LV2: 0, LV3: 0, LV4: 0 };
+      let attempts = 0, correct = 0;
+      questions.forEach(q => {
+        const h = getQHist(q.id);
+        attempts += h.attempts;
+        correct += h.correct;
+        counts[getMasteryLevel(h).code]++;
+      });
+      const rate = attempts > 0 ? ((correct / attempts) * 100).toFixed(1) + "%" : "-";
+      document.getElementById("overallStats").innerHTML = `
+        <div class="stat-box"><div class="stat-num">${rate}</div><div class="stat-label">総合正答率 (${correct}/${attempts})</div></div>
+        <div class="stat-box"><div class="stat-num">${counts.LV4} / ${questions.length}</div><div class="stat-label">Lv.4 習得済み</div></div>
+        <div class="stat-box"><div class="stat-num">${counts.LV1}</div><div class="stat-label">Lv.1 要復習</div></div>
+        <div class="stat-box"><div class="stat-num">${counts.LV2 + counts.LV3}</div><div class="stat-label">Lv.2〜3 定着中</div></div>
+      `;
+
+      const cats = [...new Set(questions.map(q => q.category))];
+      document.getElementById("categoryStats").innerHTML = cats.map(c => {
+        const qs = questions.filter(q => q.category === c);
+        let cAtt = 0, cCor = 0, cLv4 = 0;
+        qs.forEach(q => {
+          const h = getQHist(q.id);
+          cAtt += h.attempts;
+          cCor += h.correct;
+          if (getMasteryLevel(h).code === "LV4") cLv4++;
+        });
+        const cRate = cAtt > 0 ? ((cCor / cAtt) * 100).toFixed(1) + "%" : "-";
+        return `<div class="cat-row">
+          <div><strong>${escapeHtml(c)}</strong><br><span style="color:var(--muted);font-size:0.78rem;">Lv.4: ${cLv4}/${qs.length}問</span></div>
+          <div style="text-align:right;">${cRate}<br><span style="color:var(--muted);font-size:0.78rem;">${cCor}/${cAtt}</span></div>
+        </div>`;
+      }).join("");
+    }
+
+    function escapeHtml(s) {
+      return String(s ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    // Events
+    document.getElementById("categorySelect").addEventListener("change", applyFilters);
+    document.getElementById("levelSelect").addEventListener("change", applyFilters);
+    document.getElementById("prevBtn").addEventListener("click", () => {
+      if (!filtered.length) return;
+      currentIdx = (currentIdx - 1 + filtered.length) % filtered.length;
+      renderQuestion();
+    });
+    document.getElementById("nextBtn").addEventListener("click", () => {
+      if (!filtered.length) return;
+      currentIdx = (currentIdx + 1) % filtered.length;
+      renderQuestion();
+    });
+
+    document.querySelectorAll(".bottom-nav button").forEach(btn => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(".bottom-nav button").forEach(b => b.classList.remove("active"));
+        btn.classList.add("active");
+        const tab = btn.dataset.tab;
+        ["quiz", "stats", "manage"].forEach(t => {
+          document.getElementById("tab-" + t).classList.toggle("hidden", t !== tab);
+        });
+        if (tab === "stats") renderStats();
+      });
+    });
+
+    document.getElementById("reloadJsonBtn").addEventListener("click", () => initQuestions(true));
+    document.getElementById("exportJsonBtn").addEventListener("click", () => {
+      document.getElementById("backupArea").value = JSON.stringify(historyMap, null, 2);
+    });
+    document.getElementById("importJsonBtn").addEventListener("click", () => {
+      try {
+        const parsed = JSON.parse(document.getElementById("backupArea").value);
+        if (typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("形式不正");
+        historyMap = parsed;
+        saveHistory();
+        updateHeaderStats();
+        applyFilters();
+        alert("履歴を復元しました。");
+      } catch {
+        alert("JSON形式が正しくありません。");
+      }
+    });
+    document.getElementById("resetHistoryBtn").addEventListener("click", () => {
+      if (!confirm("直近3回履歴・総合正答率をすべてリセットしますか？")) return;
+      historyMap = {};
+      saveHistory();
+      updateHeaderStats();
+      applyFilters();
+    });
+
+    initQuestions(false);
+  </script>
+</body>
+</html>
