@@ -1411,336 +1411,281 @@
 
       // Transient UI & Session State
       let currentScreen = 'top';
-      let lvFilter = 'all';
+      let selectedLevels = new Set(); // empty = 'all' ("すべて")
       let checkedCategories = new Set();
       let pendingResumeCategory = null;
       let activeSession = null;
 
-      function getLocalDateStr(d = new Date()) {
-        const y = d.getFullYear();
-        const m = String(d.getMonth() + 1).padStart(2, '0');
-        const day = String(d.getDate()).padStart(2, '0');
-        return `${y}-${m}-${day}`;
+      // Utility: Local Date String 'YYYY-MM-DD'
+      function getLocalDateStr(date = new Date()) {
+        const y = date.getFullYear();
+        const m = String(date.getMonth() + 1).padStart(2, '0');
+        const d = String(date.getDate()).padStart(2, '0');
+        return `${y}-${m}-${d}`;
       }
 
-      function shuffle(arr) {
-        const a = [...arr];
-        for (let i = a.length - 1; i > 0; i--) {
+      // Utility: Days remaining until examDate (at least 1 for division safety)
+      function getDaysRemaining() {
+        const todayStr = getLocalDateStr();
+        const [ty, tm, td] = todayStr.split('-').map(Number);
+        const [ey, em, ed] = (appState.examDate || DEFAULT_EXAM_DATE).split('-').map(Number);
+        const todayUtc = Date.UTC(ty, tm - 1, td);
+        const examUtc = Date.UTC(ey, em - 1, ed);
+        const diffDays = Math.ceil((examUtc - todayUtc) / (1000 * 60 * 60 * 24));
+        return Math.max(0, diffDays);
+      }
+
+      // Utility: Fisher-Yates Shuffle
+      function shuffleArray(arr) {
+        const copy = [...arr];
+        for (let i = copy.length - 1; i > 0; i--) {
           const j = Math.floor(Math.random() * (i + 1));
-          [a[i], a[j]] = [a[j], a[i]];
+          [copy[i], copy[j]] = [copy[j], copy[i]];
         }
-        return a;
+        return copy;
       }
 
-      function escapeHtml(str) {
-        return String(str)
-          .replace(/&/g, '&amp;')
-          .replace(/</g, '&lt;')
-          .replace(/>/g, '&gt;')
-          .replace(/"/g, '&quot;');
-      }
-
+      // Utility: Toast Notification
+      let toastTimer = null;
       function showToast(msg) {
         const el = document.getElementById('toast');
         el.textContent = msg;
         el.classList.remove('hidden');
-        clearTimeout(showToast._timer);
-        showToast._timer = setTimeout(() => el.classList.add('hidden'), 2200);
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => {
+          el.classList.add('hidden');
+        }, 2400);
       }
 
-      // Sync date rollover cleanly
-      function syncDailyRollover() {
-        const today = getLocalDateStr();
-        if (appState.lastDate !== today) {
-          if (appState.lastDate && appState.todayCount > 0) {
-            appState.history[appState.lastDate] = Math.max(
-              Number(appState.history[appState.lastDate]) || 0,
-              appState.todayCount
-            );
-          }
-          appState.lastDate = today;
-          appState.todayCount = Number(appState.history[today]) || 0;
-          saveState();
-        }
-      }
-
+      // Persistence: Load & Save
       function loadState() {
         try {
           const raw = localStorage.getItem(STORAGE_KEY);
           if (raw) {
             const parsed = JSON.parse(raw);
-            appState.examDate = parsed.examDate || DEFAULT_EXAM_DATE;
-            appState.targetLaps = Math.min(5, Math.max(1, Number(parsed.targetLaps) || 3));
-            appState.lastDate = parsed.lastDate || getLocalDateStr();
-            appState.todayCount = Math.max(0, Number(parsed.todayCount) || 0);
-            appState.history = (parsed.history && typeof parsed.history === 'object') ? parsed.history : {};
-            appState.questionHistory = (parsed.questionHistory && typeof parsed.questionHistory === 'object') ? parsed.questionHistory : {};
-            appState.categoryProgress = (parsed.categoryProgress && typeof parsed.categoryProgress === 'object') ? parsed.categoryProgress : {};
+            appState = {
+              ...appState,
+              ...parsed,
+              history: parsed.history || {},
+              questionHistory: parsed.questionHistory || {},
+              categoryProgress: parsed.categoryProgress || {}
+            };
           }
-        } catch (e) {
-          console.error('Failed to load state:', e);
+        } catch (err) {
+          console.warn('Failed to load state:', err);
         }
         syncDailyRollover();
       }
 
       function saveState() {
         try {
-          const today = getLocalDateStr();
-          appState.lastDate = today;
-          appState.history[today] = appState.todayCount;
           localStorage.setItem(STORAGE_KEY, JSON.stringify(appState));
-        } catch (e) {
-          console.error('Failed to save state:', e);
+        } catch (err) {
+          console.warn('Failed to save state:', err);
         }
       }
 
-      function getCatState(catName) {
-        if (!appState.categoryProgress[catName]) {
-          appState.categoryProgress[catName] = {
-            completedLaps: 0,
-            normalAnsweredIds: [],
-            paused: null
-          };
-        }
-        const st = appState.categoryProgress[catName];
-        if (!Array.isArray(st.normalAnsweredIds)) st.normalAnsweredIds = [];
-        if (typeof st.completedLaps !== 'number') st.completedLaps = 0;
-        return st;
-      }
-
-      // Parse answer string ("A"|"B"|"C"|"D") or index (0..3) into 0..3
-      function normalizeAnswerIndex(ans) {
-        if (typeof ans === 'number' && ans >= 0 && ans <= 3) return ans;
-        const s = String(ans || 'A').trim().toUpperCase();
-        const idx = ANSWER_LETTERS.indexOf(s);
-        return idx >= 0 ? idx : 0;
-      }
-
-      // Extract exact JSON categories in order of appearance without remapping
-      function ingestQuestions(rawArray, sourceLabel) {
-        const valid = rawArray.filter(item =>
-          item && typeof item.question === 'string' && Array.isArray(item.options) && item.options.length >= 2
-        );
-
-        const catMap = new Map();
-        questionById.clear();
-        allQuestions = [];
-
-        valid.forEach((raw, idx) => {
-          const catName = String(raw.category || '未分類').trim();
-          if (!catMap.has(catName)) {
-            catMap.set(catName, []);
+      function syncDailyRollover() {
+        const today = getLocalDateStr();
+        if (appState.lastDate !== today) {
+          if (appState.lastDate && appState.todayCount > 0) {
+            appState.history[appState.lastDate] = (appState.history[appState.lastDate] || 0) + appState.todayCount;
           }
-          const catList = catMap.get(catName);
-          const qId = (raw.id !== undefined && raw.id !== null) ? Number(raw.id) : (idx + 1);
+          appState.lastDate = today;
+          appState.todayCount = 0;
+          saveState();
+        }
+      }
 
-          const normalized = {
-            id: qId,
-            category: catName,
-            seqNum: catList.length + 1,
-            question: raw.question,
-            options: raw.options.slice(0, 4).map(String),
-            answerIdx: normalizeAnswerIndex(raw.answer),
-            explanation: String(raw.explanation || '解説はありません。')
-          };
-
-          catList.push(normalized);
-          allQuestions.push(normalized);
-          questionById.set(qId, normalized);
-        });
-
-        genres = Array.from(catMap.entries()).map(([name, questions]) => {
-          getCatState(name); // Ensure state entry exists
-          return { name, questions };
-        });
-
-        document.getElementById('dataSourceStatus').textContent =
-          `${sourceLabel}（${genres.length}ジャンル・全${allQuestions.length}問）`;
+      function incrementTodayCount(delta = 1) {
+        syncDailyRollover();
+        appState.todayCount += delta;
+        const today = getLocalDateStr();
+        appState.history[today] = appState.todayCount;
         saveState();
       }
 
-      async function initQuestionData() {
-        try {
-          const res = await fetch('./questions_500.json', { cache: 'no-store' });
-          if (!res.ok) throw new Error(`HTTP ${res.status}`);
-          const data = await res.json();
-          const list = Array.isArray(data) ? data : (Array.isArray(data.questions) ? data.questions : null);
-          if (!list || list.length === 0) throw new Error('Empty JSON');
+      // Question Bank Construction (Dynamic from JSON categories)
+      function applyQuestionsData(rawList, sourceLabel) {
+        const valid = (Array.isArray(rawList) ? rawList : []).filter(item =>
+          item && typeof item.question === 'string' && Array.isArray(item.options) && item.options.length >= 2
+        ).map((item, idx) => ({
+          id: item.id !== undefined ? item.id : idx + 1,
+          category: String(item.category || '未分類').trim(),
+          question: String(item.question).trim(),
+          options: item.options.map(o => String(o)),
+          answer: String(item.answer || 'A').trim().toUpperCase(),
+          explanation: String(item.explanation || '')
+        }));
 
-          ingestQuestions(list, 'questions_500.json');
-          document.getElementById('fallbackUploadBar').classList.add('hidden');
-        } catch (err) {
-          ingestQuestions(BUILTIN_FALLBACK_QUESTIONS, '内蔵サンプル');
-          document.getElementById('fallbackUploadBar').classList.remove('hidden');
+        if (valid.length === 0) {
+          showToast('有効な問題データが見つかりませんでした');
+          return false;
         }
+
+        allQuestions = valid;
+        questionById = new Map();
+        const catMap = new Map();
+
+        allQuestions.forEach(q => {
+          questionById.set(q.id, q);
+          if (!catMap.has(q.category)) {
+            catMap.set(q.category, []);
+          }
+          catMap.get(q.category).push(q);
+        });
+
+        genres = Array.from(catMap.entries()).map(([name, questions]) => ({
+          name,
+          questions
+        }));
+
+        // Ensure progress entry exists for every category
+        genres.forEach(g => {
+          if (!appState.categoryProgress[g.name]) {
+            appState.categoryProgress[g.name] = {
+              completedLaps: 0,
+              normalAnsweredIds: [],
+              paused: null
+            };
+          }
+        });
+
+        document.getElementById('dataSourceStatus').textContent = `${sourceLabel}（${allQuestions.length}問 / ${genres.length}ジャンル）`;
+        saveState();
+        renderAll();
+        return true;
       }
 
-      // Compute recent accuracy & Lv (last 3 attempts per question in that genre)
+      async function initQuestionBank() {
+        try {
+          const res = await fetch('./questions_500.json', { cache: 'no-cache' });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const data = await res.json();
+          if (applyQuestionsData(data, 'questions_500.json')) {
+            document.getElementById('fallbackUploadBar').classList.add('hidden');
+            return;
+          }
+        } catch (err) {
+          console.info('Fallback to built-in questions:', err);
+        }
+        applyQuestionsData(BUILTIN_FALLBACK_QUESTIONS, '内蔵サンプル');
+        document.getElementById('fallbackUploadBar').classList.remove('hidden');
+      }
+
+      // Compute Genre Mastery Level (Lv1..Lv4) from recent up-to-3 attempts per question
       function getGenreLvInfo(genre) {
-        let totalAttempts = 0;
-        let correctAttempts = 0;
+        let totalWeight = 0;
+        let attemptedCount = 0;
 
         genre.questions.forEach(q => {
           const hist = appState.questionHistory[q.id];
           if (Array.isArray(hist) && hist.length > 0) {
-            const recent3 = hist.slice(-3);
-            totalAttempts += recent3.length;
-            correctAttempts += recent3.filter(r => r === 'ok').length;
+            attemptedCount++;
+            const okCount = hist.filter(r => r === 'ok').length;
+            totalWeight += okCount / hist.length;
           }
         });
 
-        if (totalAttempts === 0) {
-          return {
-            lv: 'lv1',
-            label: 'Lv1',
-            accPct: null,
-            accText: '未着手',
-            pillClass: 'pill-muted'
-          };
+        if (attemptedCount === 0) {
+          return { lv: 'lv1', label: 'Lv1 (未着手)', pct: 0, pillClass: 'pill-muted' };
         }
 
-        const acc = Math.round((correctAttempts / totalAttempts) * 100);
-        if (acc >= 90) {
-          return { lv: 'lv4', label: 'Lv4', accPct: acc, accText: `${acc}%`, pillClass: 'pill-emerald' };
-        }
-        if (acc >= 70) {
-          return { lv: 'lv3', label: 'Lv3', accPct: acc, accText: `${acc}%`, pillClass: 'pill-sky' };
-        }
-        if (acc >= 50) {
-          return { lv: 'lv2', label: 'Lv2', accPct: acc, accText: `${acc}%`, pillClass: 'pill-amber' };
-        }
-        return { lv: 'lv1', label: 'Lv1', accPct: acc, accText: `${acc}%`, pillClass: 'pill-rose' };
+        const pct = Math.round((totalWeight / genre.questions.length) * 100);
+        if (pct >= 90) return { lv: 'lv4', label: `Lv4 (${pct}%)`, pct, pillClass: 'pill-emerald' };
+        if (pct >= 70) return { lv: 'lv3', label: `Lv3 (${pct}%)`, pct, pillClass: 'pill-sky' };
+        if (pct >= 50) return { lv: 'lv2', label: `Lv2 (${pct}%)`, pct, pillClass: 'pill-amber' };
+        return { lv: 'lv1', label: `Lv1 (${pct}%)`, pct, pillClass: 'pill-rose' };
       }
 
-      // Compute 3-Lap Goal Metrics
-      function computeGoalMetrics() {
-        syncDailyRollover();
-        const targetLaps = appState.targetLaps;
-        let totalGoalQuestions = 0;
-        let totalCompletedQuestions = 0;
-
-        genres.forEach(g => {
-          const qCount = g.questions.length;
-          const st = getCatState(g.name);
-          const genreGoal = qCount * targetLaps;
-          totalGoalQuestions += genreGoal;
-
-          const doneLaps = Math.min(targetLaps, st.completedLaps);
-          let doneQ = doneLaps * qCount;
-
-          // Add current lap progress if not yet finished all target laps
-          if (doneLaps < targetLaps) {
-            if (st.paused && st.paused.mode === 'normal') {
-              doneQ += Math.min(qCount, st.paused.index || 0);
-            } else if (st.normalAnsweredIds.length > 0) {
-              doneQ += Math.min(qCount, st.normalAnsweredIds.length);
-            }
-          }
-          totalCompletedQuestions += Math.min(genreGoal, doneQ);
-        });
-
-        const totalRemaining = Math.max(0, totalGoalQuestions - totalCompletedQuestions);
-        const overallPct = totalGoalQuestions > 0
-          ? Math.min(100, Math.round((totalCompletedQuestions / totalGoalQuestions) * 100))
-          : 0;
-
-        // Days remaining (including today)
-        const now = new Date();
-        const todayZero = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-        const [ey, em, ed] = appState.examDate.split('-').map(Number);
-        const examZero = new Date(ey, (em || 1) - 1, ed || 1);
-        const diffDays = Math.floor((examZero - todayZero) / 86400000) + 1;
-        const daysLeft = Math.max(1, diffDays);
-
-        const todayCount = appState.todayCount;
-        // Daily target based on remaining work at the start of today
-        const startOfDayRemaining = totalRemaining + todayCount;
-        const dailyTarget = totalRemaining === 0
-          ? 0
-          : Math.max(1, Math.ceil(startOfDayRemaining / daysLeft));
-
-        const todayQuotaLeft = Math.max(0, dailyTarget - todayCount);
-        const todayPct = dailyTarget > 0
-          ? Math.min(100, Math.round((todayCount / dailyTarget) * 100))
-          : (totalRemaining === 0 ? 100 : 0);
-
-        const tomorrowDays = Math.max(1, daysLeft - 1);
-        const tomorrowPace = totalRemaining / tomorrowDays;
-
-        return {
-          totalGoalQuestions,
-          totalCompletedQuestions,
-          totalRemaining,
-          overallPct,
-          daysLeft: Math.max(0, diffDays),
-          todayCount,
-          dailyTarget,
-          todayQuotaLeft,
-          todayPct,
-          tomorrowPace
-        };
-      }
-
-      // Navigation
+      // Screen Switching
       function showScreen(screenName) {
         currentScreen = screenName;
-        document.getElementById('screenTop').classList.toggle('hidden', screenName !== 'top');
-        document.getElementById('screenGenres').classList.toggle('hidden', screenName !== 'genres');
-        document.getElementById('screenPlay').classList.toggle('hidden', screenName !== 'play');
-        document.getElementById('screenResult').classList.toggle('hidden', screenName !== 'result');
-
-        if (screenName === 'top') renderTopScreen();
-        if (screenName === 'genres') renderGenreScreen();
+        ['screenTop', 'screenGenres', 'screenPlay', 'screenResult'].forEach(id => {
+          document.getElementById(id).classList.add('hidden');
+        });
+        if (screenName === 'top') {
+          document.getElementById('screenTop').classList.remove('hidden');
+          renderTopScreen();
+        } else if (screenName === 'genres') {
+          document.getElementById('screenGenres').classList.remove('hidden');
+          renderGenreScreen();
+        } else if (screenName === 'play') {
+          document.getElementById('screenPlay').classList.remove('hidden');
+        } else if (screenName === 'result') {
+          document.getElementById('screenResult').classList.remove('hidden');
+        }
+        window.scrollTo({ top: 0, behavior: 'instant' });
       }
 
-      // Render Screen 1: TOP
+      // Render Screen 1: TOP Dashboard
       function renderTopScreen() {
-        const m = computeGoalMetrics();
-        document.getElementById('examDateInput').value = appState.examDate;
-        document.getElementById('targetLapsSelect').value = String(appState.targetLaps);
+        syncDailyRollover();
+        document.getElementById('examDateInput').value = appState.examDate || DEFAULT_EXAM_DATE;
+        document.getElementById('targetLapsSelect').value = String(appState.targetLaps || 3);
 
-        document.getElementById('kpiTodayCount').textContent = m.todayCount.toLocaleString();
-        document.getElementById('kpiTodayBadge').textContent = `${m.todayPct}%`;
-        document.getElementById('kpiTodayBar').style.width = `${m.todayPct}%`;
+        const targetLaps = Number(appState.targetLaps) || 3;
+        const totalQuestions = allQuestions.length;
+        const totalGoal = totalQuestions * targetLaps;
 
-        document.getElementById('kpiDailyTarget').textContent = m.dailyTarget.toLocaleString();
-        const quotaEl = document.getElementById('kpiTodayRemainQuota');
-        if (m.totalRemaining === 0) {
-          quotaEl.innerHTML = '<strong style="color:#34d399;">全周回完了！</strong>';
-        } else if (m.todayQuotaLeft === 0) {
-          quotaEl.innerHTML = '<strong style="color:#34d399;">今日のノルマ達成！</strong>';
-        } else {
-          quotaEl.innerHTML = `今日あと <strong>${m.todayQuotaLeft}</strong> 問`;
-        }
+        let completedTotal = 0;
+        let firstPausedGenre = null;
 
-        document.getElementById('kpiRemainingCount').textContent = m.totalRemaining.toLocaleString();
-        document.getElementById('kpiTotalGoalLabel').textContent = `計 ${m.totalGoalQuestions.toLocaleString()} 問`;
-        document.getElementById('kpiCompletedSub').innerHTML = `完了 <strong>${m.totalCompletedQuestions.toLocaleString()}</strong> 問`;
+        genres.forEach(g => {
+          const prog = appState.categoryProgress[g.name] || { completedLaps: 0, normalAnsweredIds: [], paused: null };
+          const gTotal = g.questions.length;
+          const cappedLaps = Math.min(prog.completedLaps, targetLaps);
+          const inLapDone = prog.completedLaps < targetLaps ? Math.min((prog.normalAnsweredIds || []).length, gTotal) : 0;
+          completedTotal += cappedLaps * gTotal + inLapDone;
 
-        document.getElementById('kpiDaysLeft').textContent = m.daysLeft.toLocaleString();
-        document.getElementById('kpiTomorrowPace').innerHTML = `明日以降 <strong>${m.tomorrowPace.toFixed(1)}</strong> 問/日`;
-
-        document.getElementById('kpiOverallPct').textContent = `${m.overallPct}%`;
-        document.getElementById('kpiOverallBar').style.width = `${m.overallPct}%`;
-        document.getElementById('topCategoryCountText').textContent = `全${genres.length}ジャンル（${allQuestions.length}問）`;
-
-        // Check any paused category for quick resume
-        const pausedGenre = genres.find(g => {
-          const st = getCatState(g.name);
-          return st.paused && Array.isArray(st.paused.queueIds) && st.paused.queueIds.length > 0;
+          if (!firstPausedGenre && prog.paused && Array.isArray(prog.paused.queue) && prog.paused.index < prog.paused.queue.length) {
+            firstPausedGenre = { genre: g, paused: prog.paused };
+          }
         });
 
-        const banner = document.getElementById('topPausedBanner');
-        if (pausedGenre) {
-          const p = getCatState(pausedGenre.name).paused;
-          const prefix = p.mode === 'reloop' ? '再周回中断' : '中断中';
-          const step = Math.min(p.queueIds.length, (p.index || 0) + 1);
-          banner.classList.remove('hidden');
-          document.getElementById('topPausedText').textContent =
-            `${pausedGenre.name}（${prefix} ${step}/${p.queueIds.length}問目）`;
-          document.getElementById('topQuickResumeBtn').onclick = () => resumeCategorySession(pausedGenre.name);
+        completedTotal = Math.min(completedTotal, totalGoal);
+        const remainingTotal = Math.max(0, totalGoal - completedTotal);
+        const daysLeft = getDaysRemaining();
+        const effectiveDays = Math.max(1, daysLeft);
+
+        // Include today's already solved count in today's starting quota calculation
+        const quotaBase = remainingTotal + appState.todayCount;
+        const dailyTarget = Math.ceil(quotaBase / effectiveDays);
+        const todayRemain = Math.max(0, dailyTarget - appState.todayCount);
+        const todayPct = dailyTarget > 0 ? Math.min(100, Math.round((appState.todayCount / dailyTarget) * 100)) : 100;
+        const tomorrowDays = Math.max(1, daysLeft - 1);
+        const tomorrowPace = daysLeft > 1 ? (remainingTotal / tomorrowDays).toFixed(1) : remainingTotal.toFixed(1);
+        const overallPct = totalGoal > 0 ? Math.min(100, Math.round((completedTotal / totalGoal) * 100)) : 0;
+
+        document.getElementById('kpiTodayCount').textContent = appState.todayCount;
+        document.getElementById('kpiTodayBadge').textContent = `${todayPct}%`;
+        document.getElementById('kpiTodayBar').style.width = `${todayPct}%`;
+
+        document.getElementById('kpiDailyTarget').textContent = dailyTarget;
+        document.getElementById('kpiTodayRemainQuota').innerHTML = todayRemain === 0
+          ? `<strong style="color:#34d399;">今日のノルマ達成！</strong>`
+          : `今日あと <strong>${todayRemain}</strong> 問`;
+
+        document.getElementById('kpiTotalGoalLabel').textContent = `計 ${totalGoal} 問`;
+        document.getElementById('kpiRemainingCount').textContent = remainingTotal;
+        document.getElementById('kpiCompletedSub').innerHTML = `完了 <strong>${completedTotal}</strong> 問`;
+
+        document.getElementById('kpiDaysLeft').textContent = daysLeft;
+        document.getElementById('kpiTomorrowPace').innerHTML = `明日以降 <strong>${tomorrowPace}</strong> 問/日`;
+
+        document.getElementById('kpiOverallPct').textContent = `${overallPct}%`;
+        document.getElementById('kpiOverallBar').style.width = `${overallPct}%`;
+        document.getElementById('topCategoryCountText').textContent = `全${genres.length}ジャンル（${totalQuestions}問）`;
+
+        const pausedBanner = document.getElementById('topPausedBanner');
+        if (firstPausedGenre) {
+          const p = firstPausedGenre.paused;
+          const label = p.isRetry ? '再周回中断' : '中断中';
+          document.getElementById('topPausedText').textContent = `${label}：${firstPausedGenre.genre.name}（${p.index + 1}/${p.queue.length}問目）`;
+          pausedBanner.classList.remove('hidden');
+          pausedBanner.dataset.category = firstPausedGenre.genre.name;
         } else {
-          banner.classList.add('hidden');
+          pausedBanner.classList.add('hidden');
         }
       }
 
@@ -1749,64 +1694,84 @@
         syncDailyRollover();
         document.getElementById('genreNavTodayBadge').textContent = `今日 ${appState.todayCount}問`;
 
+        const isAllSelected = selectedLevels.size === 0;
         document.querySelectorAll('#lvFilterBar .lv-chip').forEach(btn => {
-          btn.classList.toggle('active', btn.dataset.lv === lvFilter);
+          const lv = btn.dataset.lv;
+          if (lv === 'all') {
+            btn.classList.toggle('active', isAllSelected);
+          } else {
+            btn.classList.toggle('active', !isAllSelected && selectedLevels.has(lv));
+          }
         });
 
         const listEl = document.getElementById('genreListContainer');
         listEl.innerHTML = '';
 
         const filteredGenres = genres.filter(g => {
-          if (lvFilter === 'all') return true;
-          return getGenreLvInfo(g).lv === lvFilter;
+          if (isAllSelected) return true;
+          return selectedLevels.has(getGenreLvInfo(g).lv);
         });
 
         if (filteredGenres.length === 0) {
-          listEl.innerHTML = `
-            <div style="background:var(--bg-surface); border:1px solid var(--border); border-radius:var(--radius-md); padding:32px 16px; text-align:center; font-size:13px; font-weight:700; color:var(--text-sub);">
-              選択中のLvに該当するジャンルがありません
-            </div>`;
+          listEl.innerHTML = `<div class="overall-card" style="text-align:center; color:var(--text-sub); padding:24px;">選択中のレベル条件に一致するジャンルがありません。</div>`;
         } else {
+          const targetLaps = Number(appState.targetLaps) || 3;
           filteredGenres.forEach(g => {
-            const st = getCatState(g.name);
+            const prog = appState.categoryProgress[g.name] || { completedLaps: 0, normalAnsweredIds: [], paused: null };
             const lvInfo = getGenreLvInfo(g);
             const isChecked = checkedCategories.has(g.name);
-            const targetLaps = appState.targetLaps;
-            const isMastered = st.completedLaps >= targetLaps;
-            const currentLap = Math.min(targetLaps, st.completedLaps + (isMastered ? 0 : 1));
-            const lapText = isMastered
-              ? `${st.completedLaps}/${targetLaps}周完了`
-              : `${currentLap}/${targetLaps}周目`;
-
-            let interruptBadge = '';
-            if (st.paused && Array.isArray(st.paused.queueIds) && st.paused.queueIds.length > 0) {
-              const prefix = st.paused.mode === 'reloop' ? '再周回中断' : '中断中';
-              const step = Math.min(st.paused.queueIds.length, (st.paused.index || 0) + 1);
-              interruptBadge = `<span class="kpi-pill pill-amber">${prefix} ${step}/${st.paused.queueIds.length}問目</span>`;
-            }
+            const currentLapDisplay = Math.min(prog.completedLaps + 1, targetLaps);
+            const lapDone = prog.completedLaps >= targetLaps;
 
             const card = document.createElement('div');
             card.className = `genre-card${isChecked ? ' checked' : ''}`;
+
+            let pausedHtml = '';
+            if (prog.paused && Array.isArray(prog.paused.queue) && prog.paused.index < prog.paused.queue.length) {
+              const pPrefix = prog.paused.isRetry ? '再周回中断' : '中断中';
+              pausedHtml = `<span class="kpi-pill pill-amber">${pPrefix} ${prog.paused.index + 1}/${prog.paused.queue.length}問目</span>`;
+            }
+
+            const lapBadge = lapDone
+              ? `<span class="kpi-pill pill-emerald">${targetLaps}周達成</span>`
+              : `<span style="color:#a5b4fc;">${currentLapDisplay}/${targetLaps}周目</span>`;
+
             card.innerHTML = `
-              <label class="genre-check-area" aria-label="${escapeHtml(g.name)}を選択">
-                <input type="checkbox" data-check-cat="${escapeHtml(g.name)}" ${isChecked ? 'checked' : ''} />
+              <label class="genre-check-area" aria-label="${g.name}を選択">
+                <input type="checkbox" ${isChecked ? 'checked' : ''} />
               </label>
-              <button type="button" class="genre-body-btn" data-open-cat="${escapeHtml(g.name)}">
+              <button type="button" class="genre-body-btn">
                 <div class="genre-info">
                   <div class="genre-title-row">
                     <span class="genre-name">${escapeHtml(g.name)}</span>
-                    <span class="kpi-pill ${lvInfo.pillClass}">${lvInfo.label} (${lvInfo.accText})</span>
+                    <span class="kpi-pill ${lvInfo.pillClass}" style="flex-shrink:0;">${lvInfo.label}</span>
                   </div>
                   <div class="genre-meta-row">
-                    <span>全 ${g.questions.length} 問</span>
+                    <span>全${g.questions.length}問</span>
                     <span>•</span>
-                    <span style="color:${isMastered ? '#34d399' : '#a5b4fc'}; font-weight:800;">${lapText}</span>
-                    ${interruptBadge}
+                    ${lapBadge}
+                    ${pausedHtml}
                   </div>
                 </div>
                 <span class="chevron">›</span>
               </button>
             `;
+
+            const checkbox = card.querySelector('input[type="checkbox"]');
+            checkbox.addEventListener('change', () => {
+              if (checkbox.checked) {
+                checkedCategories.add(g.name);
+              } else {
+                checkedCategories.delete(g.name);
+              }
+              renderGenreScreen();
+            });
+
+            const bodyBtn = card.querySelector('.genre-body-btn');
+            bodyBtn.addEventListener('click', () => {
+              handleGenreCardTap(g.name);
+            });
+
             listEl.appendChild(card);
           });
         }
@@ -1814,482 +1779,462 @@
         // Update Sticky Mix Bar
         const mixBar = document.getElementById('stickyMixBar');
         if (checkedCategories.size > 0) {
-          let totalSelectedQ = 0;
-          genres.forEach(g => {
-            if (checkedCategories.has(g.name)) totalSelectedQ += g.questions.length;
-          });
           mixBar.classList.remove('hidden');
-          document.getElementById('startSelectedMixBtn').textContent =
-            `選択した ${checkedCategories.size} ジャンルをミックス出題（計 ${totalSelectedQ} 問）`;
+          document.getElementById('startSelectedMixBtn').textContent = `選択した ${checkedCategories.size} ジャンルをミックス出題`;
         } else {
           mixBar.classList.add('hidden');
         }
       }
 
-      // Single Genre Tap Handler
-      function onSingleGenreTap(catName) {
-        const st = getCatState(catName);
-        if (st.paused && Array.isArray(st.paused.queueIds) && st.paused.queueIds.length > 0) {
-          pendingResumeCategory = catName;
-          const prefix = st.paused.mode === 'reloop' ? '再周回中断' : '中断中';
-          const step = Math.min(st.paused.queueIds.length, (st.paused.index || 0) + 1);
-          document.getElementById('resumeModalTitle').textContent = catName;
-          document.getElementById('resumeModalDesc').textContent =
-            `${prefix} ${step}/${st.paused.queueIds.length}問目 から再開できます。`;
+      function handleGenreCardTap(categoryName) {
+        const prog = appState.categoryProgress[categoryName];
+        if (prog && prog.paused && Array.isArray(prog.paused.queue) && prog.paused.index < prog.paused.queue.length) {
+          pendingResumeCategory = categoryName;
+          const p = prog.paused;
+          const prefix = p.isRetry ? '再周回中断' : '中断中';
+          document.getElementById('resumeModalTitle').textContent = categoryName;
+          document.getElementById('resumeModalDesc').textContent = `${prefix} ${p.index + 1}/${p.queue.length}問目 から再開できます。`;
           document.getElementById('resumeModal').classList.remove('hidden');
           return;
         }
-        startFreshSingleSession(catName);
+        startSingleGenreSession(categoryName);
       }
 
-      function closeResumeModal() {
-        pendingResumeCategory = null;
-        document.getElementById('resumeModal').classList.add('hidden');
-      }
-
-      function resumeCategorySession(catName) {
-        const st = getCatState(catName);
-        if (!st.paused || !Array.isArray(st.paused.queueIds)) return;
-        const p = st.paused;
-
-        activeSession = {
-          isMix: false,
-          categoryName: catName,
-          mode: p.mode || 'normal', // 'normal' | 'reloop'
-          reloopCount: p.reloopCount || 0,
-          queueIds: [...p.queueIds],
-          index: Math.min(p.index || 0, p.queueIds.length - 1),
-          results: { ...(p.results || {}) },
-          countedIds: new Set(Array.isArray(p.countedIds) ? p.countedIds : []),
-          answeredCurrent: false
-        };
-
-        showScreen('play');
-        renderPlayScreen();
-      }
-
-      function startFreshSingleSession(catName) {
-        const genre = genres.find(g => g.name === catName);
+      function startSingleGenreSession(categoryName) {
+        const genre = genres.find(g => g.name === categoryName);
         if (!genre) return;
-        const st = getCatState(catName);
-        st.paused = null;
-        st.normalAnsweredIds = [];
 
-        const shuffledIds = shuffle(genre.questions.map(q => q.id));
+        const prog = appState.categoryProgress[categoryName] || { completedLaps: 0, normalAnsweredIds: [], paused: null };
+        prog.paused = null;
+        prog.normalAnsweredIds = [];
+        appState.categoryProgress[categoryName] = prog;
+        saveState();
+
+        const queueIds = shuffleArray(genre.questions.map(q => q.id));
         activeSession = {
-          isMix: false,
-          categoryName: catName,
-          mode: 'normal',
-          reloopCount: 0,
-          queueIds: shuffledIds,
+          mode: 'single',
+          categoryName,
+          categoryNames: [categoryName],
+          isRetry: false,
+          queue: queueIds,
           index: 0,
-          results: {},
-          countedIds: new Set(),
+          missedIds: [],
+          correctCount: 0,
+          answeredCurrent: false
+        };
+        persistSinglePauseState();
+        openPlayScreen();
+      }
+
+      function resumePausedSingleSession(categoryName) {
+        const prog = appState.categoryProgress[categoryName];
+        if (!prog || !prog.paused) {
+          startSingleGenreSession(categoryName);
+          return;
+        }
+        const p = prog.paused;
+        activeSession = {
+          mode: 'single',
+          categoryName,
+          categoryNames: [categoryName],
+          isRetry: Boolean(p.isRetry),
+          queue: [...p.queue],
+          index: p.index,
+          missedIds: [...(p.missedIds || [])],
+          correctCount: Number(p.correctCount) || 0,
+          answeredCurrent: false
+        };
+        openPlayScreen();
+      }
+
+      function startMultiGenreMixSession(categoryNames) {
+        const pool = [];
+        categoryNames.forEach(name => {
+          const g = genres.find(item => item.name === name);
+          if (g) {
+            g.questions.forEach(q => pool.push(q.id));
+          }
+        });
+        if (pool.length === 0) return;
+
+        activeSession = {
+          mode: 'mix',
+          categoryName: `${categoryNames.length}ジャンルミックス`,
+          categoryNames: [...categoryNames],
+          isRetry: false,
+          queue: shuffleArray(pool),
+          index: 0,
+          missedIds: [],
+          correctCount: 0,
+          answeredCurrent: false
+        };
+        openPlayScreen();
+      }
+
+      function startRetryMissedSession(prevSession) {
+        if (!prevSession || prevSession.missedIds.length === 0) return;
+        const retryQueue = shuffleArray(prevSession.missedIds);
+
+        activeSession = {
+          mode: prevSession.mode,
+          categoryName: prevSession.categoryName,
+          categoryNames: [...prevSession.categoryNames],
+          isRetry: true,
+          queue: retryQueue,
+          index: 0,
+          missedIds: [],
+          correctCount: 0,
           answeredCurrent: false
         };
 
-        persistActivePauseSnapshot(0);
-        saveState();
-        showScreen('play');
-        renderPlayScreen();
+        if (activeSession.mode === 'single') {
+          persistSinglePauseState();
+        }
+        openPlayScreen();
       }
 
-      function startSelectedMixSession() {
-        const selectedGenres = genres.filter(g => checkedCategories.has(g.name));
-        if (selectedGenres.length === 0) return;
-        if (selectedGenres.length === 1) {
-          onSingleGenreTap(selectedGenres[0].name);
+      function persistSinglePauseState() {
+        if (!activeSession || activeSession.mode !== 'single') return;
+        const prog = appState.categoryProgress[activeSession.categoryName];
+        if (!prog) return;
+        if (activeSession.index >= activeSession.queue.length) {
+          prog.paused = null;
+        } else {
+          prog.paused = {
+            isRetry: activeSession.isRetry,
+            queue: [...activeSession.queue],
+            index: activeSession.index,
+            missedIds: [...activeSession.missedIds],
+            correctCount: activeSession.correctCount
+          };
+        }
+        saveState();
+      }
+
+      // Render Screen 3: Play Question
+      function openPlayScreen() {
+        showScreen('play');
+        renderCurrentQuestion();
+      }
+
+      function renderCurrentQuestion() {
+        if (!activeSession) return;
+        const total = activeSession.queue.length;
+        const idx = activeSession.index;
+
+        if (idx >= total) {
+          completeActiveSession();
           return;
         }
 
-        const combinedIds = [];
-        selectedGenres.forEach(g => {
-          g.questions.forEach(q => combinedIds.push(q.id));
-        });
-
-        activeSession = {
-          isMix: true,
-          categoryName: `${selectedGenres.length}ジャンルミックス`,
-          mode: 'mix',
-          reloopCount: 0,
-          queueIds: shuffle(combinedIds),
-          index: 0,
-          results: {},
-          countedIds: new Set(),
-          answeredCurrent: false
-        };
-
-        showScreen('play');
-        renderPlayScreen();
-      }
-
-      // Persist interrupt state after every answer or when tapping "中断して一覧へ"
-      function persistActivePauseSnapshot(nextIdx) {
-        if (!activeSession || activeSession.isMix) return;
-        const st = getCatState(activeSession.categoryName);
-        if (!st) return;
-
-        if (nextIdx >= activeSession.queueIds.length) {
-          st.paused = null;
-        } else {
-          st.paused = {
-            mode: activeSession.mode,
-            reloopCount: activeSession.reloopCount,
-            queueIds: [...activeSession.queueIds],
-            index: nextIdx,
-            results: { ...activeSession.results },
-            countedIds: Array.from(activeSession.countedIds)
-          };
-        }
-      }
-
-      // Render Screen 3: Quiz Play
-      function renderPlayScreen() {
-        if (!activeSession) return;
-        const qId = activeSession.queueIds[activeSession.index];
+        const qId = activeSession.queue[idx];
         const q = questionById.get(qId);
-        if (!q) return;
-
-        const total = activeSession.queueIds.length;
-        const curStep = activeSession.index + 1;
-        const genreObj = genres.find(g => g.name === q.category);
-        const catTotal = genreObj ? genreObj.questions.length : total;
-
-        document.getElementById('playProgressCounter').textContent = `${curStep} / ${total}問目`;
-        document.getElementById('playProgressBar').style.width = `${Math.round((curStep / total) * 100)}%`;
-
-        const modeBadge = document.getElementById('playModeBadge');
-        if (activeSession.mode === 'reloop') {
-          modeBadge.textContent = `再周回 ${activeSession.reloopCount}回目`;
-          modeBadge.className = 'kpi-pill pill-amber';
-        } else if (activeSession.isMix) {
-          modeBadge.textContent = 'ミックスシャッフル';
-          modeBadge.className = 'kpi-pill pill-emerald';
-        } else {
-          modeBadge.textContent = 'シャッフル周回';
-          modeBadge.className = 'kpi-pill pill-primary';
+        if (!q) {
+          activeSession.index++;
+          renderCurrentQuestion();
+          return;
         }
-
-        document.getElementById('playCurrentGenreName').textContent = q.category;
-        document.getElementById('playSeqLabel').textContent = `第 ${q.seqNum} / ${catTotal} 問`;
-        document.getElementById('playQuestionText').textContent = q.question;
-
-        const missedCount = Object.values(activeSession.results).filter(v => v === 'ng').length;
-        document.getElementById('playSessionMissedCount').textContent = String(missedCount);
-        document.getElementById('playSessionTodayCount').textContent = String(appState.todayCount);
 
         activeSession.answeredCurrent = false;
-        document.getElementById('playExplanationBox').classList.add('hidden');
 
-        const optsEl = document.getElementById('playOptionsContainer');
-        optsEl.innerHTML = '';
+        const badgeEl = document.getElementById('playModeBadge');
+        if (activeSession.isRetry) {
+          badgeEl.textContent = '誤答再周回';
+          badgeEl.className = 'kpi-pill pill-amber';
+        } else if (activeSession.mode === 'mix') {
+          badgeEl.textContent = 'ミックス出題';
+          badgeEl.className = 'kpi-pill pill-sky';
+        } else {
+          badgeEl.textContent = 'シャッフル周回';
+          badgeEl.className = 'kpi-pill pill-primary';
+        }
 
-        q.options.forEach((optText, idx) => {
+        document.getElementById('playProgressCounter').textContent = `${idx + 1} / ${total}問目`;
+        document.getElementById('playProgressBar').style.width = `${Math.round((idx / total) * 100)}%`;
+        document.getElementById('playCurrentGenreName').textContent = q.category;
+        document.getElementById('playSeqLabel').textContent = `問題ID #${q.id}`;
+        document.getElementById('playQuestionText').textContent = q.question;
+        document.getElementById('playSessionMissedCount').textContent = activeSession.missedIds.length;
+        document.getElementById('playSessionTodayCount').textContent = appState.todayCount;
+
+        const expBox = document.getElementById('playExplanationBox');
+        expBox.classList.add('hidden');
+        expBox.classList.remove('is-ok', 'is-ng');
+
+        const optsContainer = document.getElementById('playOptionsContainer');
+        optsContainer.innerHTML = '';
+
+        q.options.forEach((optText, optIdx) => {
+          const letter = ANSWER_LETTERS[optIdx] || String(optIdx + 1);
           const btn = document.createElement('button');
           btn.type = 'button';
           btn.className = 'option-btn';
+          btn.dataset.letter = letter;
           btn.innerHTML = `
-            <span class="option-letter">${ANSWER_LETTERS[idx] || idx + 1}</span>
+            <span class="option-letter">${letter}</span>
             <span>${escapeHtml(optText)}</span>
           `;
-          btn.addEventListener('click', () => handleOptionTap(idx));
-          optsEl.appendChild(btn);
+          btn.addEventListener('click', () => handleAnswerSelect(letter));
+          optsContainer.appendChild(btn);
         });
       }
 
-      function handleOptionTap(selectedIdx) {
+      function handleAnswerSelect(chosenLetter) {
         if (!activeSession || activeSession.answeredCurrent) return;
         activeSession.answeredCurrent = true;
-        syncDailyRollover();
 
-        const qId = activeSession.queueIds[activeSession.index];
+        const qId = activeSession.queue[activeSession.index];
         const q = questionById.get(qId);
-        const isCorrect = selectedIdx === q.answerIdx;
-        const mark = isCorrect ? 'ok' : 'ng';
+        const isCorrect = chosenLetter === q.answer;
 
-        // 1. Record session result
-        activeSession.results[qId] = mark;
-
-        // 2. Increment todayCount only once per question in this session (prevents double counting on resume)
-        if (!activeSession.countedIds.has(qId)) {
-          activeSession.countedIds.add(qId);
-          appState.todayCount += 1;
-        }
-
-        // 3. Update per-question recent history (last 3 attempts for Lv calculation)
-        if (!Array.isArray(appState.questionHistory[qId])) {
-          appState.questionHistory[qId] = [];
-        }
-        appState.questionHistory[qId].push(mark);
-        if (appState.questionHistory[qId].length > 3) {
-          appState.questionHistory[qId] = appState.questionHistory[qId].slice(-3);
-        }
-
-        // 4. Update normal lap progress counter if in normal mode
-        if (!activeSession.isMix && activeSession.mode === 'normal') {
-          const st = getCatState(activeSession.categoryName);
-          if (!st.normalAnsweredIds.includes(qId)) {
-            st.normalAnsweredIds.push(qId);
-          }
-        }
-
-        // 5. Save interrupt state pointing to next index
-        persistActivePauseSnapshot(activeSession.index + 1);
-        saveState();
-
-        // Update footer counters immediately
-        const missedCount = Object.values(activeSession.results).filter(v => v === 'ng').length;
-        document.getElementById('playSessionMissedCount').textContent = String(missedCount);
-        document.getElementById('playSessionTodayCount').textContent = String(appState.todayCount);
-
-        // Visual feedback on option buttons
-        const optBtns = document.getElementById('playOptionsContainer').querySelectorAll('button');
-        optBtns.forEach((btn, idx) => {
+        // Highlight option buttons
+        document.querySelectorAll('#playOptionsContainer .option-btn').forEach(btn => {
           btn.disabled = true;
-          if (idx === q.answerIdx) {
+          const l = btn.dataset.letter;
+          if (l === q.answer) {
             btn.classList.add('opt-correct');
-          } else if (idx === selectedIdx && !isCorrect) {
+          } else if (l === chosenLetter && !isCorrect) {
             btn.classList.add('opt-wrong');
           } else {
             btn.classList.add('opt-dim');
           }
         });
 
-        // Show explanation box & next button
-        const expBox = document.getElementById('playExplanationBox');
-        const verdictEl = document.getElementById('playVerdictText');
-        const correctChoiceEl = document.getElementById('playCorrectChoiceText');
-        const expTextEl = document.getElementById('playExplanationText');
-        const nextBtn = document.getElementById('playNextBtn');
+        // Update per-question recent history (last 3)
+        const prevHist = appState.questionHistory[q.id] || [];
+        appState.questionHistory[q.id] = [...prevHist, isCorrect ? 'ok' : 'ng'].slice(-3);
 
-        expBox.classList.remove('hidden', 'is-ok', 'is-ng');
+        // Update session metrics
         if (isCorrect) {
-          expBox.classList.add('is-ok');
-          verdictEl.textContent = '○ 正解！';
-          verdictEl.style.color = '#34d399';
-          correctChoiceEl.textContent = '';
+          activeSession.correctCount++;
         } else {
-          expBox.classList.add('is-ng');
-          verdictEl.textContent = '× 不正解';
-          verdictEl.style.color = '#fb7185';
-          correctChoiceEl.textContent = `正解: ${ANSWER_LETTERS[q.answerIdx]}`;
+          if (!activeSession.missedIds.includes(q.id)) {
+            activeSession.missedIds.push(q.id);
+          }
         }
 
-        expTextEl.textContent = q.explanation;
-        nextBtn.textContent = activeSession.index >= activeSession.queueIds.length - 1
-          ? '結果を見る →'
-          : '次の問題へ →';
+        // Update normal-lap progress per category (for 3-lap goal tracking)
+        if (!activeSession.isRetry) {
+          const prog = appState.categoryProgress[q.category];
+          if (prog && !prog.normalAnsweredIds.includes(q.id)) {
+            prog.normalAnsweredIds.push(q.id);
+          }
+        }
+
+        // Increment Today's Answered Count immediately (prevents double counting on resume)
+        incrementTodayCount(1);
+
+        // Advance pointer so if user interrupts now, next resume starts at next question
+        activeSession.index++;
+        if (activeSession.mode === 'single') {
+          persistSinglePauseState();
+        } else {
+          saveState();
+        }
+
+        // Show feedback & explanation
+        const expBox = document.getElementById('playExplanationBox');
+        expBox.classList.remove('hidden', 'is-ok', 'is-ng');
+        expBox.classList.add(isCorrect ? 'is-ok' : 'is-ng');
+
+        document.getElementById('playVerdictText').textContent = isCorrect ? '○ 正解！' : '× 不正解';
+        document.getElementById('playVerdictText').style.color = isCorrect ? '#34d399' : '#fb7185';
+        document.getElementById('playCorrectChoiceText').textContent = `正解: ${q.answer}`;
+        document.getElementById('playExplanationText').textContent = q.explanation || '解説はありません。';
+
+        const isLast = activeSession.index >= activeSession.queue.length;
+        document.getElementById('playNextBtn').textContent = isLast ? '結果画面へ →' : '次の問題へ →';
+        document.getElementById('playProgressBar').style.width = `${Math.round((activeSession.index / activeSession.queue.length) * 100)}%`;
+        document.getElementById('playSessionMissedCount').textContent = activeSession.missedIds.length;
+        document.getElementById('playSessionTodayCount').textContent = appState.todayCount;
       }
 
-      function onNextQuestionTap() {
+      function completeActiveSession() {
         if (!activeSession) return;
-        if (activeSession.index < activeSession.queueIds.length - 1) {
-          activeSession.index += 1;
-          renderPlayScreen();
-        } else {
-          finishRoundAndShowResult();
+        const finished = { ...activeSession };
+
+        // Clear pause state and increment completed laps if normal round finished
+        if (finished.mode === 'single') {
+          const prog = appState.categoryProgress[finished.categoryName];
+          if (prog) {
+            prog.paused = null;
+            if (!finished.isRetry) {
+              prog.completedLaps = (prog.completedLaps || 0) + 1;
+              prog.normalAnsweredIds = [];
+            }
+          }
+        } else if (finished.mode === 'mix' && !finished.isRetry) {
+          finished.categoryNames.forEach(catName => {
+            const g = genres.find(item => item.name === catName);
+            const prog = appState.categoryProgress[catName];
+            if (g && prog && prog.normalAnsweredIds.length >= g.questions.length) {
+              prog.completedLaps = (prog.completedLaps || 0) + 1;
+              prog.normalAnsweredIds = [];
+            }
+          });
         }
-      }
+        saveState();
 
-      // Screen 4: Auto Result Screen
-      function finishRoundAndShowResult() {
-        const s = activeSession;
-        const total = s.queueIds.length;
-        let correctCount = 0;
-        const missedQuestions = [];
+        // Render Screen 4: Auto Result
+        const total = finished.queue.length;
+        const correct = finished.correctCount;
+        const missedCount = finished.missedIds.length;
+        const pct = total > 0 ? Math.round((correct / total) * 100) : 100;
 
-        s.queueIds.forEach(qId => {
-          if (s.results[qId] === 'ok') {
-            correctCount += 1;
-          } else {
-            const q = questionById.get(qId);
-            if (q) missedQuestions.push(q);
-          }
-        });
+        document.getElementById('resTotalNum').textContent = total;
+        document.getElementById('resCorrectNum').textContent = correct;
+        document.getElementById('resAccuracyPct').textContent = `${pct}%`;
 
-        const accuracyPct = total > 0 ? Math.round((correctCount / total) * 100) : 100;
+        const clearBanner = document.getElementById('resultClearBanner');
+        const wrongBanner = document.getElementById('resultWrongBanner');
+        const missedCard = document.getElementById('resMissedCard');
+        const actionsWrong = document.getElementById('resActionsWithWrong');
+        const actionsClear = document.getElementById('resActionsAllClear');
 
-        // Clear active interrupt state for this session
-        if (!s.isMix && s.categoryName) {
-          const st = getCatState(s.categoryName);
-          st.paused = null;
-          if (missedQuestions.length === 0) {
-            st.completedLaps += 1;
-            st.normalAnsweredIds = [];
-          }
-        } else if (s.isMix && missedQuestions.length === 0) {
-          const involvedCats = [...new Set(s.queueIds.map(id => questionById.get(id)?.category).filter(Boolean))];
-          involvedCats.forEach(cat => {
-            const st = getCatState(cat);
-            st.paused = null;
-            st.completedLaps += 1;
-            st.normalAnsweredIds = [];
+        if (missedCount === 0) {
+          clearBanner.classList.remove('hidden');
+          wrongBanner.classList.add('hidden');
+          missedCard.classList.add('hidden');
+          actionsWrong.classList.add('hidden');
+          actionsClear.classList.remove('hidden');
+          document.getElementById('resultClearSub').textContent = `${finished.categoryName} を全問正解でクリアしました！`;
+        } else {
+          clearBanner.classList.add('hidden');
+          wrongBanner.classList.remove('hidden');
+          missedCard.classList.remove('hidden');
+          actionsWrong.classList.remove('hidden');
+          actionsClear.classList.add('hidden');
+          document.getElementById('resultWrongSub').textContent = `${missedCount}問間違えました。全問正解になるまで再周回できます。`;
+          document.getElementById('resRetryWrongBtn').textContent = `間違えた問題を再周回 (${missedCount}問)`;
+
+          const missedItemsEl = document.getElementById('resMissedItems');
+          missedItemsEl.innerHTML = '';
+          finished.missedIds.forEach(mId => {
+            const mq = questionById.get(mId);
+            if (!mq) return;
+            const row = document.createElement('div');
+            row.className = 'missed-item';
+            row.innerHTML = `
+              <div class="missed-item-head">
+                <span>#${mq.id} ${escapeHtml(mq.category)}</span>
+                <span>正解: ${mq.answer}</span>
+              </div>
+              <div class="missed-item-q">${escapeHtml(mq.question)}</div>
+            `;
+            missedItemsEl.appendChild(row);
           });
         }
 
-        saveState();
+        // Keep reference for retry button
+        window.__lastFinishedSession = finished;
         showScreen('result');
-
-        document.getElementById('resTotalNum').textContent = String(total);
-        document.getElementById('resCorrectNum').textContent = String(correctCount);
-        document.getElementById('resAccuracyPct').textContent = `${accuracyPct}%`;
-
-        if (missedQuestions.length === 0) {
-          document.getElementById('resultClearBanner').classList.remove('hidden');
-          document.getElementById('resultWrongBanner').classList.add('hidden');
-          document.getElementById('resMissedCard').classList.add('hidden');
-          document.getElementById('resActionsWithWrong').classList.add('hidden');
-          document.getElementById('resActionsAllClear').classList.remove('hidden');
-
-          document.getElementById('resultClearSub').textContent = s.isMix
-            ? '選択ジャンルの全問正解を達成しました！'
-            : `${s.categoryName} の1周を全問正解で完了しました！`;
-        } else {
-          document.getElementById('resultClearBanner').classList.add('hidden');
-          document.getElementById('resultWrongBanner').classList.remove('hidden');
-          document.getElementById('resultWrongSub').textContent =
-            `${missedQuestions.length}問の間違いがありました。全問正解になるまで何度でも再周回できます。`;
-
-          document.getElementById('resMissedCard').classList.remove('hidden');
-          document.getElementById('resMissedItems').innerHTML = missedQuestions.map(q => `
-            <div class="missed-item">
-              <div class="missed-item-head">
-                <span>ID:${q.id}（第${q.seqNum}問）</span>
-                <span>正解: ${ANSWER_LETTERS[q.answerIdx]}</span>
-              </div>
-              <div class="missed-item-q">${escapeHtml(q.question)}</div>
-            </div>
-          `).join('');
-
-          document.getElementById('resActionsWithWrong').classList.remove('hidden');
-          document.getElementById('resActionsAllClear').classList.add('hidden');
-          document.getElementById('resRetryWrongBtn').textContent =
-            `間違えた問題を再周回（${missedQuestions.length}問）`;
-        }
       }
 
-      // Re-loop ONLY missed questions (shuffled) until 0 remain
-      function startMissedReloop() {
-        if (!activeSession) return;
-        const missedIds = activeSession.queueIds.filter(qId => activeSession.results[qId] !== 'ok');
-        if (missedIds.length === 0) {
-          showScreen('genres');
-          return;
-        }
-
-        const nextReloopCount = (activeSession.reloopCount || 0) + 1;
-        activeSession = {
-          isMix: activeSession.isMix,
-          categoryName: activeSession.categoryName,
-          mode: 'reloop',
-          reloopCount: nextReloopCount,
-          queueIds: shuffle(missedIds),
-          index: 0,
-          results: {},
-          countedIds: new Set(),
-          answeredCurrent: false
-        };
-
-        persistActivePauseSnapshot(0);
-        saveState();
-        showScreen('play');
-        renderPlayScreen();
-      }
-
-      // Settings & Backup Modal
+      // Render Settings & 7-Day Log Modal
       function openSettingsModal() {
         syncDailyRollover();
         const grid = document.getElementById('recentLogsGrid');
         grid.innerHTML = '';
-        const now = new Date();
-        for (let i = 6; i >= 0; i--) {
-          const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() - i);
+
+        for (let offset = 6; offset >= 0; offset--) {
+          const d = new Date();
+          d.setDate(d.getDate() - offset);
           const key = getLocalDateStr(d);
-          const cnt = i === 0 ? appState.todayCount : (Number(appState.history[key]) || 0);
+          const count = offset === 0 ? appState.todayCount : (appState.history[key] || 0);
+          const label = `${d.getMonth() + 1}/${d.getDate()}`;
+
           const cell = document.createElement('div');
           cell.innerHTML = `
-            <div style="font-size:13px; font-weight:900; color:${cnt > 0 ? '#34d399' : 'var(--text-muted)'};">${cnt}</div>
-            <div style="font-size:10px; color:var(--text-sub);">${d.getMonth() + 1}/${d.getDate()}</div>
+            <div style="font-size:10px; color:var(--text-sub);">${label}</div>
+            <div style="font-size:14px; font-weight:900; color:${count > 0 ? '#34d399' : 'var(--text-muted)'}; margin-top:2px;">${count}</div>
           `;
           grid.appendChild(cell);
         }
+
         document.getElementById('settingsModal').classList.remove('hidden');
       }
 
-      function closeSettingsModal() {
-        document.getElementById('settingsModal').classList.add('hidden');
-        if (currentScreen === 'top') renderTopScreen();
-        if (currentScreen === 'genres') renderGenreScreen();
-      }
-
-      function handleJsonFileLoad(file) {
+      function handleJsonFileUpload(file) {
         if (!file) return;
         const reader = new FileReader();
-        reader.onload = (ev) => {
+        reader.onload = (e) => {
           try {
-            const parsed = JSON.parse(ev.target.result);
-            const list = Array.isArray(parsed) ? parsed : (Array.isArray(parsed.questions) ? parsed.questions : null);
-            if (!list || list.length === 0) throw new Error('Invalid questions format');
-
-            ingestQuestions(list, file.name);
-            document.getElementById('fallbackUploadBar').classList.add('hidden');
-            checkedCategories.clear();
-            closeSettingsModal();
-            if (currentScreen === 'top') renderTopScreen();
-            if (currentScreen === 'genres') renderGenreScreen();
-            showToast(`${file.name}（全${allQuestions.length}問）を読み込みました`);
-          } catch (_) {
-            showToast('JSONファイルの形式が正しくありません');
+            const parsed = JSON.parse(e.target.result);
+            if (applyQuestionsData(parsed, file.name)) {
+              document.getElementById('fallbackUploadBar').classList.add('hidden');
+              document.getElementById('settingsModal').classList.add('hidden');
+              showToast(`${file.name} を読み込みました`);
+            }
+          } catch (err) {
+            showToast('JSONファイルの解析に失敗しました');
           }
         };
         reader.readAsText(file);
       }
 
-      // Bind DOM Events
+      function escapeHtml(str) {
+        return String(str)
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;')
+          .replace(/'/g, '&#39;');
+      }
+
+      function renderAll() {
+        if (currentScreen === 'top') renderTopScreen();
+        else if (currentScreen === 'genres') renderGenreScreen();
+      }
+
+      // Event Bindings
       function bindEvents() {
-        // Screen 1: TOP
         document.getElementById('examDateInput').addEventListener('change', (e) => {
-          if (!e.target.value) return;
-          appState.examDate = e.target.value;
-          saveState();
-          renderTopScreen();
-          showToast('試験日を更新しました');
+          if (e.target.value) {
+            appState.examDate = e.target.value;
+            saveState();
+            renderTopScreen();
+            showToast('試験日を更新しました');
+          }
         });
 
         document.getElementById('targetLapsSelect').addEventListener('change', (e) => {
-          appState.targetLaps = Math.min(5, Math.max(1, Number(e.target.value) || 3));
+          appState.targetLaps = Number(e.target.value) || 3;
           saveState();
           renderTopScreen();
-          showToast(`目標周回数を ${appState.targetLaps}周 に変更しました`);
+          showToast(`目標周回数を${appState.targetLaps}周に変更しました`);
         });
 
-        document.getElementById('goGenreSelectBtn').addEventListener('click', () => {
-          showScreen('genres');
-        });
+        document.getElementById('goGenreSelectBtn').addEventListener('click', () => showScreen('genres'));
+        document.getElementById('backToTopBtn').addEventListener('click', () => showScreen('top'));
 
-        document.getElementById('topOpenHistoryBtn').addEventListener('click', openSettingsModal);
-        document.getElementById('openSettingsBtn').addEventListener('click', openSettingsModal);
-
-        document.getElementById('directJsonUploadInput').addEventListener('change', (e) => {
-          handleJsonFileLoad(e.target.files && e.target.files[0]);
-          e.target.value = '';
-        });
-
-        // Screen 2: Genre Selection
-        document.getElementById('backToTopBtn').addEventListener('click', () => {
-          showScreen('top');
+        document.getElementById('topQuickResumeBtn').addEventListener('click', () => {
+          const cat = document.getElementById('topPausedBanner').dataset.category;
+          if (cat) resumePausedSingleSession(cat);
         });
 
         document.getElementById('lvFilterBar').addEventListener('click', (e) => {
           const btn = e.target.closest('.lv-chip');
           if (!btn) return;
-          lvFilter = btn.dataset.lv;
+          const lv = btn.dataset.lv;
+          if (lv === 'all') {
+            selectedLevels.clear();
+          } else {
+            if (selectedLevels.has(lv)) {
+              selectedLevels.delete(lv);
+            } else {
+              selectedLevels.add(lv);
+            }
+            // If all 4 levels are selected, normalize back to "すべて"
+            if (selectedLevels.size === 4) {
+              selectedLevels.clear();
+            }
+          }
           renderGenreScreen();
         });
 
         document.getElementById('selectVisibleAllBtn').addEventListener('click', () => {
           genres
-            .filter(g => lvFilter === 'all' || getGenreLvInfo(g).lv === lvFilter)
+            .filter(g => selectedLevels.size === 0 || selectedLevels.has(getGenreLvInfo(g).lv))
             .forEach(g => checkedCategories.add(g.name));
           renderGenreScreen();
         });
@@ -2299,79 +2244,70 @@
           renderGenreScreen();
         });
 
-        document.getElementById('genreListContainer').addEventListener('change', (e) => {
-          const cb = e.target.closest('input[data-check-cat]');
-          if (!cb) return;
-          const cat = cb.dataset.checkCat;
-          if (cb.checked) checkedCategories.add(cat);
-          else checkedCategories.delete(cat);
-          renderGenreScreen();
-        });
-
-        document.getElementById('genreListContainer').addEventListener('click', (e) => {
-          const openBtn = e.target.closest('[data-open-cat]');
-          if (!openBtn) return;
-          onSingleGenreTap(openBtn.dataset.openCat);
+        document.getElementById('startSelectedMixBtn').addEventListener('click', () => {
+          if (checkedCategories.size === 0) return;
+          startMultiGenreMixSession(Array.from(checkedCategories));
         });
 
         document.getElementById('discardPausedSelectedBtn').addEventListener('click', () => {
-          let cleared = 0;
-          checkedCategories.forEach(cat => {
-            const st = getCatState(cat);
-            if (st.paused) {
-              st.paused = null;
-              cleared += 1;
+          checkedCategories.forEach(name => {
+            if (appState.categoryProgress[name]) {
+              appState.categoryProgress[name].paused = null;
             }
           });
           saveState();
           renderGenreScreen();
-          showToast(cleared > 0 ? `${cleared}件の中断データを破棄しました` : '選択中ジャンルに中断データはありません');
+          showToast('選択ジャンルの中断データを破棄しました');
         });
 
-        document.getElementById('startSelectedMixBtn').addEventListener('click', startSelectedMixSession);
-
-        // Resume Choice Modal
-        document.getElementById('closeResumeModalBtn').addEventListener('click', closeResumeModal);
+        // Resume Modal Actions
+        document.getElementById('closeResumeModalBtn').addEventListener('click', () => {
+          document.getElementById('resumeModal').classList.add('hidden');
+        });
         document.getElementById('resumeContinueBtn').addEventListener('click', () => {
-          const cat = pendingResumeCategory;
-          closeResumeModal();
-          if (cat) resumeCategorySession(cat);
+          document.getElementById('resumeModal').classList.add('hidden');
+          if (pendingResumeCategory) resumePausedSingleSession(pendingResumeCategory);
         });
         document.getElementById('resumeRestartBtn').addEventListener('click', () => {
-          const cat = pendingResumeCategory;
-          closeResumeModal();
-          if (cat) startFreshSingleSession(cat);
+          document.getElementById('resumeModal').classList.add('hidden');
+          if (pendingResumeCategory) startSingleGenreSession(pendingResumeCategory);
         });
 
-        // Screen 3: Quiz Play
+        // Play Screen Actions
         document.getElementById('interruptAndExitBtn').addEventListener('click', () => {
-          if (activeSession && !activeSession.isMix) {
-            persistActivePauseSnapshot(activeSession.index);
-            saveState();
-            showToast('中断データを保存しました');
+          if (activeSession && activeSession.mode === 'single') {
+            persistSinglePauseState();
+            showToast('進捗を保存して中断しました');
           }
           activeSession = null;
           showScreen('genres');
         });
 
-        document.getElementById('playNextBtn').addEventListener('click', onNextQuestionTap);
+        document.getElementById('playNextBtn').addEventListener('click', () => {
+          renderCurrentQuestion();
+        });
 
-        // Screen 4: Auto Result
-        document.getElementById('resBackListWrongBtn').addEventListener('click', () => {
-          activeSession = null;
-          showScreen('genres');
+        // Result Screen Actions
+        document.getElementById('resBackListWrongBtn').addEventListener('click', () => showScreen('genres'));
+        document.getElementById('resBackListClearBtn').addEventListener('click', () => showScreen('genres'));
+        document.getElementById('resRetryWrongBtn').addEventListener('click', () => {
+          if (window.__lastFinishedSession) {
+            startRetryMissedSession(window.__lastFinishedSession);
+          }
         });
-        document.getElementById('resBackListClearBtn').addEventListener('click', () => {
-          activeSession = null;
-          showScreen('genres');
-        });
-        document.getElementById('resRetryWrongBtn').addEventListener('click', startMissedReloop);
 
         // Settings & Backup Modal
-        document.getElementById('closeSettingsModalBtn').addEventListener('click', closeSettingsModal);
+        document.getElementById('openSettingsBtn').addEventListener('click', openSettingsModal);
+        document.getElementById('topOpenHistoryBtn').addEventListener('click', openSettingsModal);
+        document.getElementById('closeSettingsModalBtn').addEventListener('click', () => {
+          document.getElementById('settingsModal').classList.add('hidden');
+        });
+
+        document.getElementById('directJsonUploadInput').addEventListener('change', (e) => {
+          handleJsonFileUpload(e.target.files[0]);
+        });
         document.getElementById('modalJsonUploadInput').addEventListener('change', (e) => {
-          handleJsonFileLoad(e.target.files && e.target.files[0]);
-          e.target.value = '';
+          handleJsonFileUpload(e.target.files[0]);
         });
 
         document.getElementById('exportProgressBtn').addEventListener('click', () => {
@@ -2380,33 +2316,34 @@
           const a = document.createElement('a');
           a.href = url;
           a.download = `g_kentei_progress_${getLocalDateStr()}.json`;
-          document.body.appendChild(a);
           a.click();
-          a.remove();
           URL.revokeObjectURL(url);
-          showToast('進捗バックアップを保存しました');
+          showToast('学習進捗をエクスポートしました');
         });
 
         document.getElementById('importProgressInput').addEventListener('change', (e) => {
-          const file = e.target.files && e.target.files[0];
+          const file = e.target.files[0];
           if (!file) return;
           const reader = new FileReader();
           reader.onload = (ev) => {
             try {
               const imported = JSON.parse(ev.target.result);
-              if (!imported || typeof imported !== 'object' || !imported.categoryProgress) {
-                throw new Error('Invalid backup');
-              }
-              localStorage.setItem(STORAGE_KEY, JSON.stringify(imported));
-              loadState();
-              closeSettingsModal();
-              showToast('進捗バックアップを復元しました');
-            } catch (_) {
-              showToast('バックアップJSONの読み込みに失敗しました');
+              appState = {
+                ...appState,
+                ...imported,
+                history: imported.history || {},
+                questionHistory: imported.questionHistory || {},
+                categoryProgress: imported.categoryProgress || {}
+              };
+              saveState();
+              renderAll();
+              document.getElementById('settingsModal').classList.add('hidden');
+              showToast('進捗データを復元しました');
+            } catch (err) {
+              showToast('進捗データの読み込みに失敗しました');
             }
           };
           reader.readAsText(file);
-          e.target.value = '';
         });
 
         document.getElementById('resetProgressBtn').addEventListener('click', () => {
@@ -2420,32 +2357,2398 @@
             questionHistory: {},
             categoryProgress: {}
           };
-          genres.forEach(g => getCatState(g.name));
-          checkedCategories.clear();
+          genres.forEach(g => {
+            appState.categoryProgress[g.name] = { completedLaps: 0, normalAnsweredIds: [], paused: null };
+          });
           saveState();
-          closeSettingsModal();
-          showScreen('top');
+          renderAll();
+          document.getElementById('settingsModal').classList.add('hidden');
           showToast('学習データをリセットしました');
         });
-
-        // Monitor date change every minute
-        setInterval(() => {
-          const before = appState.lastDate;
-          syncDailyRollover();
-          if (before !== appState.lastDate) {
-            if (currentScreen === 'top') renderTopScreen();
-            if (currentScreen === 'genres') renderGenreScreen();
-          }
-        }, 60000);
       }
 
-      // Boot
-      (async function boot() {
-        loadState();
-        bindEvents();
-        await initQuestionData();
-        renderTopScreen();
-      })();
+      // Bootstrap
+      loadState();
+      bindEvents();
+      initQuestionBank();
+      showScreen('top');
+    })();
+  </script>
+</body>
+</html><!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>G検定 3周マスター</title>
+  <style>
+    :root {
+      --bg-base: #0b1020;
+      --bg-surface: #131b31;
+      --bg-surface-2: #1b2542;
+      --bg-surface-hover: #222f52;
+      --border: #273459;
+      --border-strong: #394b7d;
+      --text-main: #f1f5f9;
+      --text-sub: #94a3b8;
+      --text-muted: #64748b;
+      --primary: #6366f1;
+      --primary-hover: #4f46e5;
+      --primary-soft: rgba(99, 102, 241, 0.16);
+      --emerald: #10b981;
+      --emerald-soft: rgba(16, 185, 129, 0.16);
+      --amber: #f59e0b;
+      --amber-soft: rgba(245, 158, 11, 0.16);
+      --rose: #f43f5e;
+      --rose-soft: rgba(244, 63, 94, 0.16);
+      --sky: #38bdf8;
+      --sky-soft: rgba(56, 189, 248, 0.16);
+      --radius-lg: 18px;
+      --radius-md: 14px;
+      --radius-sm: 10px;
+      --shadow-card: 0 6px 20px rgba(0, 0, 0, 0.25);
+    }
+
+    * {
+      box-sizing: border-box;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      min-height: 100%;
+      background-color: var(--bg-base);
+      color: var(--text-main);
+      font-family: -apple-system, BlinkMacSystemFont, "Hiragino Kaku Gothic ProN", "Hiragino Sans", "Noto Sans JP", Meiryo, sans-serif;
+      line-height: 1.5;
+      overflow-x: hidden;
+    }
+
+    button, input, select {
+      font-family: inherit;
+      color: inherit;
+    }
+
+    button {
+      cursor: pointer;
+      border: none;
+      background: none;
+      transition: transform 0.12s ease, background-color 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
+    }
+
+    button:active:not(:disabled) {
+      transform: scale(0.98);
+    }
+
+    button:disabled {
+      cursor: default;
+    }
+
+    .hidden {
+      display: none !important;
+    }
+
+    /* App Shell */
+    .app-header {
+      position: sticky;
+      top: 0;
+      z-index: 30;
+      background: rgba(11, 16, 32, 0.88);
+      backdrop-filter: blur(12px);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .header-inner {
+      max-width: 680px;
+      margin: 0 auto;
+      padding: 0 16px;
+      height: 56px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+
+    .brand-icon {
+      width: 34px;
+      height: 34px;
+      border-radius: 10px;
+      background: linear-gradient(135deg, #6366f1, #4338ca);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-weight: 900;
+      font-size: 16px;
+      color: #fff;
+      flex-shrink: 0;
+      box-shadow: 0 4px 12px rgba(99, 102, 241, 0.35);
+    }
+
+    .brand-title {
+      font-size: 15px;
+      font-weight: 800;
+      letter-spacing: -0.01em;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .brand-sub {
+      font-size: 10px;
+      color: var(--text-sub);
+      display: block;
+    }
+
+    .header-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+
+    .icon-btn {
+      min-width: 40px;
+      height: 40px;
+      padding: 0 10px;
+      border-radius: var(--radius-sm);
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      color: var(--text-main);
+      font-size: 12px;
+      font-weight: 700;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+    }
+
+    .icon-btn:hover {
+      background: var(--bg-surface-2);
+    }
+
+    .main-wrap {
+      max-width: 680px;
+      width: 100%;
+      margin: 0 auto;
+      padding: 14px 16px 28px;
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+    }
+
+    /* Screen 1: TOP Dashboard */
+    .top-screen {
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 14px;
+      min-height: calc(100dvh - 98px);
+    }
+
+    .config-strip {
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 10px 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .config-item {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--text-sub);
+    }
+
+    .config-input, .config-select {
+      background: var(--bg-surface-2);
+      border: 1px solid var(--border-strong);
+      border-radius: 8px;
+      padding: 6px 10px;
+      font-size: 13px;
+      font-weight: 800;
+      color: var(--text-main);
+      min-height: 36px;
+    }
+
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 10px;
+    }
+
+    .kpi-card {
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      box-shadow: var(--shadow-card);
+    }
+
+    .kpi-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+
+    .kpi-label {
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--text-sub);
+    }
+
+    .kpi-pill {
+      font-size: 10px;
+      font-weight: 800;
+      padding: 2px 7px;
+      border-radius: 999px;
+    }
+
+    .pill-emerald { background: var(--emerald-soft); color: #34d399; }
+    .pill-primary { background: var(--primary-soft); color: #a5b4fc; }
+    .pill-amber { background: var(--amber-soft); color: #fbbf24; }
+    .pill-sky { background: var(--sky-soft); color: #7dd3fc; }
+    .pill-rose { background: var(--rose-soft); color: #fb7185; }
+    .pill-muted { background: var(--bg-surface-2); color: var(--text-sub); }
+
+    .kpi-value-row {
+      margin: 6px 0 4px;
+      display: flex;
+      align-items: baseline;
+      gap: 4px;
+    }
+
+    .kpi-num {
+      font-size: 28px;
+      font-weight: 900;
+      letter-spacing: -0.02em;
+      line-height: 1.1;
+    }
+
+    .kpi-unit {
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--text-sub);
+    }
+
+    .kpi-foot {
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--text-sub);
+    }
+
+    .kpi-foot strong {
+      color: var(--text-main);
+      font-weight: 900;
+    }
+
+    .progress-track {
+      width: 100%;
+      height: 7px;
+      background: var(--bg-surface-2);
+      border-radius: 999px;
+      overflow: hidden;
+      margin-top: 6px;
+    }
+
+    .progress-fill {
+      height: 100%;
+      border-radius: 999px;
+      transition: width 0.3s ease;
+    }
+
+    .overall-card {
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 12px 14px;
+    }
+
+    .overall-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12px;
+      font-weight: 800;
+      margin-bottom: 6px;
+    }
+
+    .paused-banner {
+      background: rgba(245, 158, 11, 0.12);
+      border: 1px solid rgba(245, 158, 11, 0.4);
+      border-radius: var(--radius-md);
+      padding: 10px 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .paused-banner-text {
+      font-size: 12px;
+      font-weight: 700;
+      color: #fde68a;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .btn-amber-sm {
+      background: var(--amber);
+      color: #0b1020;
+      font-size: 12px;
+      font-weight: 900;
+      padding: 8px 12px;
+      border-radius: 10px;
+      min-height: 36px;
+      flex-shrink: 0;
+    }
+
+    .cta-primary {
+      width: 100%;
+      min-height: 54px;
+      padding: 14px 20px;
+      border-radius: var(--radius-lg);
+      background: linear-gradient(135deg, #6366f1, #4f46e5);
+      color: #fff;
+      font-size: 16px;
+      font-weight: 900;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      box-shadow: 0 8px 24px rgba(79, 70, 229, 0.4);
+    }
+
+    .cta-primary:hover {
+      background: linear-gradient(135deg, #4f46e5, #4338ca);
+    }
+
+    .top-footer-links {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11px;
+      color: var(--text-sub);
+      padding: 4px 2px 0;
+    }
+
+    .link-btn {
+      color: #a5b4fc;
+      font-weight: 800;
+      font-size: 12px;
+      padding: 6px 4px;
+    }
+
+    /* Fallback Upload Notice */
+    .fallback-notice {
+      background: rgba(56, 189, 248, 0.1);
+      border: 1px dashed rgba(56, 189, 248, 0.45);
+      border-radius: var(--radius-md);
+      padding: 10px 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      font-size: 11px;
+      color: #bae6fd;
+    }
+
+    /* Screen 2: Genre Selection */
+    .screen-nav {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+
+    .back-btn {
+      min-height: 40px;
+      padding: 0 12px;
+      border-radius: var(--radius-sm);
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      font-size: 12px;
+      font-weight: 800;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .screen-heading {
+      font-size: 15px;
+      font-weight: 900;
+    }
+
+    .filter-scroll {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      overflow-x: auto;
+      padding-bottom: 4px;
+      margin-bottom: 10px;
+      scrollbar-width: none;
+    }
+
+    .filter-scroll::-webkit-scrollbar {
+      display: none;
+    }
+
+    .lv-chip {
+      min-height: 36px;
+      padding: 6px 12px;
+      border-radius: 999px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      color: var(--text-sub);
+      font-size: 12px;
+      font-weight: 800;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .lv-chip.active {
+      background: var(--primary);
+      border-color: var(--primary);
+      color: #fff;
+    }
+
+    .select-toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11px;
+      color: var(--text-sub);
+      margin-bottom: 10px;
+      padding: 0 2px;
+    }
+
+    .select-toolbar-btns {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .genre-list {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      padding-bottom: 92px;
+    }
+
+    .genre-card {
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      display: flex;
+      align-items: stretch;
+      overflow: hidden;
+      transition: border-color 0.15s ease, background-color 0.15s ease;
+    }
+
+    .genre-card.checked {
+      border-color: var(--primary);
+      background: rgba(99, 102, 241, 0.08);
+    }
+
+    .genre-check-area {
+      width: 48px;
+      min-height: 64px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      flex-shrink: 0;
+      border-right: 1px solid rgba(39, 52, 89, 0.55);
+    }
+
+    .genre-check-area input[type="checkbox"] {
+      width: 20px;
+      height: 20px;
+      accent-color: var(--primary);
+      cursor: pointer;
+    }
+
+    .genre-body-btn {
+      flex: 1;
+      min-width: 0;
+      padding: 12px 14px;
+      text-align: left;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .genre-body-btn:hover {
+      background: rgba(255, 255, 255, 0.02);
+    }
+
+    .genre-info {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .genre-title-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .genre-name {
+      font-size: 14px;
+      font-weight: 800;
+      color: var(--text-main);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .genre-meta-row {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px;
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--text-sub);
+    }
+
+    .chevron {
+      color: var(--text-muted);
+      font-size: 16px;
+      font-weight: 900;
+      flex-shrink: 0;
+    }
+
+    /* Sticky Multi-Select Action Bar */
+    .sticky-mix-bar {
+      position: fixed;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      z-index: 35;
+      background: rgba(19, 27, 49, 0.96);
+      backdrop-filter: blur(12px);
+      border-top: 1px solid var(--border-strong);
+      padding: 10px 16px calc(10px + env(safe-area-inset-bottom));
+      box-shadow: 0 -8px 28px rgba(0, 0, 0, 0.45);
+    }
+
+    .sticky-mix-inner {
+      max-width: 680px;
+      margin: 0 auto;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .btn-clear-paused {
+      min-height: 48px;
+      padding: 0 12px;
+      border-radius: var(--radius-sm);
+      background: var(--rose-soft);
+      border: 1px solid rgba(244, 63, 94, 0.35);
+      color: #fda4af;
+      font-size: 12px;
+      font-weight: 800;
+      flex-shrink: 0;
+    }
+
+    .btn-start-mix {
+      flex: 1;
+      min-height: 48px;
+      padding: 0 14px;
+      border-radius: var(--radius-sm);
+      background: var(--emerald);
+      color: #052e16;
+      font-size: 13px;
+      font-weight: 900;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    /* Screen 3: Quiz Play */
+    .play-top-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 8px;
+    }
+
+    .play-status {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .play-counter {
+      font-size: 13px;
+      font-weight: 900;
+    }
+
+    .quiz-card {
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      padding: 18px 16px;
+      margin-top: 10px;
+      box-shadow: var(--shadow-card);
+    }
+
+    .quiz-meta {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 11px;
+      font-weight: 800;
+      margin-bottom: 12px;
+    }
+
+    .quiz-genre-label {
+      color: var(--text-sub);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .quiz-qnum-label {
+      color: #a5b4fc;
+      flex-shrink: 0;
+    }
+
+    .quiz-question-text {
+      font-size: 15px;
+      font-weight: 700;
+      line-height: 1.65;
+      margin: 0 0 16px;
+      color: var(--text-main);
+    }
+
+    .options-stack {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .option-btn {
+      width: 100%;
+      min-height: 52px;
+      padding: 12px 14px;
+      border-radius: var(--radius-md);
+      background: var(--bg-surface-2);
+      border: 1px solid var(--border-strong);
+      text-align: left;
+      display: flex;
+      align-items: flex-start;
+      gap: 10px;
+      font-size: 14px;
+      font-weight: 600;
+      line-height: 1.45;
+      color: var(--text-main);
+    }
+
+    .option-btn:hover:not(:disabled) {
+      background: var(--bg-surface-hover);
+      border-color: var(--primary);
+    }
+
+    .option-letter {
+      width: 26px;
+      height: 26px;
+      border-radius: 8px;
+      background: var(--bg-base);
+      border: 1px solid var(--border-strong);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 12px;
+      font-weight: 900;
+      flex-shrink: 0;
+      margin-top: 1px;
+    }
+
+    .option-btn.opt-correct {
+      background: rgba(16, 185, 129, 0.18);
+      border: 2px solid var(--emerald);
+      color: #ecfdf5;
+    }
+
+    .option-btn.opt-correct .option-letter {
+      background: var(--emerald);
+      border-color: var(--emerald);
+      color: #052e16;
+    }
+
+    .option-btn.opt-wrong {
+      background: rgba(244, 63, 94, 0.18);
+      border: 2px solid var(--rose);
+      color: #fff1f2;
+    }
+
+    .option-btn.opt-wrong .option-letter {
+      background: var(--rose);
+      border-color: var(--rose);
+      color: #fff;
+    }
+
+    .option-btn.opt-dim {
+      opacity: 0.45;
+    }
+
+    .explanation-box {
+      margin-top: 16px;
+      padding: 14px;
+      border-radius: var(--radius-md);
+      border: 1px solid var(--border-strong);
+      background: rgba(11, 16, 32, 0.65);
+    }
+
+    .explanation-box.is-ok {
+      border-color: rgba(16, 185, 129, 0.5);
+      background: rgba(16, 185, 129, 0.08);
+    }
+
+    .explanation-box.is-ng {
+      border-color: rgba(244, 63, 94, 0.5);
+      background: rgba(244, 63, 94, 0.08);
+    }
+
+    .verdict-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 15px;
+      font-weight: 900;
+      margin-bottom: 6px;
+    }
+
+    .explanation-body {
+      font-size: 13px;
+      color: #cbd5e1;
+      line-height: 1.6;
+      margin: 0 0 14px;
+    }
+
+    .btn-next-q {
+      width: 100%;
+      min-height: 50px;
+      border-radius: var(--radius-md);
+      background: var(--primary);
+      color: #fff;
+      font-size: 15px;
+      font-weight: 900;
+    }
+
+    .play-foot {
+      margin-top: 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12px;
+      color: var(--text-sub);
+      padding: 0 4px;
+    }
+
+    /* Screen 4: Result */
+    .result-wrap {
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      padding-top: 8px;
+    }
+
+    .clear-banner {
+      background: linear-gradient(135deg, #059669, #0d9488);
+      border-radius: 22px;
+      padding: 26px 20px;
+      text-align: center;
+      color: #fff;
+      box-shadow: 0 12px 30px rgba(16, 185, 129, 0.3);
+    }
+
+    .clear-badge {
+      display: inline-block;
+      background: rgba(255, 255, 255, 0.2);
+      padding: 3px 12px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 900;
+      letter-spacing: 0.06em;
+    }
+
+    .clear-title {
+      font-size: 42px;
+      font-weight: 900;
+      margin: 6px 0 4px;
+      letter-spacing: -0.02em;
+    }
+
+    .wrong-banner {
+      background: var(--bg-surface);
+      border: 2px solid rgba(245, 158, 11, 0.65);
+      border-radius: 22px;
+      padding: 22px 18px;
+      text-align: center;
+    }
+
+    .score-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 8px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 14px 10px;
+      text-align: center;
+    }
+
+    .score-label {
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--text-sub);
+    }
+
+    .score-val {
+      font-size: 24px;
+      font-weight: 900;
+      margin-top: 2px;
+    }
+
+    .missed-list-card {
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 12px 14px;
+      max-height: 220px;
+      overflow-y: auto;
+    }
+
+    .missed-list-title {
+      font-size: 12px;
+      font-weight: 900;
+      color: #fda4af;
+      margin-bottom: 8px;
+    }
+
+    .missed-item {
+      padding: 8px 10px;
+      border-radius: var(--radius-sm);
+      background: rgba(244, 63, 94, 0.1);
+      border: 1px solid rgba(244, 63, 94, 0.22);
+      margin-bottom: 6px;
+      font-size: 12px;
+    }
+
+    .missed-item-head {
+      display: flex;
+      justify-content: space-between;
+      font-weight: 800;
+      color: #fecdd3;
+      margin-bottom: 2px;
+    }
+
+    .missed-item-q {
+      color: var(--text-sub);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .result-actions-2 {
+      display: grid;
+      grid-template-columns: 1fr 1.35fr;
+      gap: 10px;
+      margin-top: 4px;
+    }
+
+    .btn-secondary-lg {
+      min-height: 52px;
+      padding: 12px 14px;
+      border-radius: var(--radius-md);
+      background: var(--bg-surface-2);
+      border: 1px solid var(--border-strong);
+      font-size: 14px;
+      font-weight: 800;
+    }
+
+    .btn-retry-lg {
+      min-height: 52px;
+      padding: 12px 14px;
+      border-radius: var(--radius-md);
+      background: var(--amber);
+      color: #0b1020;
+      font-size: 14px;
+      font-weight: 900;
+      box-shadow: 0 6px 20px rgba(245, 158, 11, 0.3);
+    }
+
+    .btn-clear-lg {
+      width: 100%;
+      min-height: 54px;
+      padding: 14px;
+      border-radius: var(--radius-md);
+      background: var(--emerald);
+      color: #052e16;
+      font-size: 16px;
+      font-weight: 900;
+      box-shadow: 0 8px 22px rgba(16, 185, 129, 0.3);
+    }
+
+    /* Modals */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 50;
+      background: rgba(5, 8, 18, 0.78);
+      backdrop-filter: blur(6px);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+    }
+
+    .modal-panel {
+      background: var(--bg-surface);
+      border: 1px solid var(--border-strong);
+      border-radius: 22px;
+      max-width: 440px;
+      width: 100%;
+      padding: 20px;
+      max-height: 88dvh;
+      overflow-y: auto;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.55);
+    }
+
+    .modal-head {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+
+    .modal-title {
+      font-size: 16px;
+      font-weight: 900;
+      margin: 4px 0 0;
+    }
+
+    .modal-stack {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .log-7days {
+      display: grid;
+      grid-template-columns: repeat(7, 1fr);
+      gap: 6px;
+      background: var(--bg-base);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 10px 8px;
+      text-align: center;
+    }
+
+    .toast {
+      position: fixed;
+      top: 66px;
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 60;
+      background: #f8fafc;
+      color: #0f172a;
+      font-size: 12px;
+      font-weight: 900;
+      padding: 9px 16px;
+      border-radius: 999px;
+      box-shadow: 0 10px 25px rgba(0, 0, 0, 0.45);
+      pointer-events: none;
+      white-space: nowrap;
+    }
+  </style>
+</head>
+<body>
+
+  <!-- Header -->
+  <header class="app-header">
+    <div class="header-inner">
+      <div class="brand">
+        <div class="brand-icon">G</div>
+        <div style="min-width:0;">
+          <div class="brand-title">G検定 3周マスター</div>
+          <span id="dataSourceStatus" class="brand-sub">問題データ読み込み中...</span>
+        </div>
+      </div>
+      <div class="header-actions">
+        <button type="button" id="openSettingsBtn" class="icon-btn" aria-label="設定とバックアップ">
+          ⚙ 設定・履歴
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="main-wrap">
+
+    <!-- =========================================================
+         SCREEN 1: TOP (Goal Management Dashboard)
+         ========================================================= -->
+    <section id="screenTop" class="top-screen">
+      <div style="display:flex; flex-direction:column; gap:10px;">
+        <!-- Exam Date & Target Laps Strip -->
+        <div class="config-strip">
+          <label class="config-item">
+            <span>試験日</span>
+            <input type="date" id="examDateInput" class="config-input" />
+          </label>
+          <label class="config-item">
+            <span>目標周回</span>
+            <select id="targetLapsSelect" class="config-select">
+              <option value="1">1周</option>
+              <option value="2">2周</option>
+              <option value="3" selected>3周</option>
+              <option value="4">4周</option>
+              <option value="5">5周</option>
+            </select>
+          </label>
+        </div>
+
+        <!-- Fallback Upload Notice (shown only when fetch ./questions_500.json fails) -->
+        <div id="fallbackUploadBar" class="fallback-notice hidden">
+          <span>外部JSON未検出（内蔵サンプル表示中）。ローカルJSON読込も可：</span>
+          <label class="btn-amber-sm" style="cursor:pointer; display:inline-flex; align-items:center;">
+            JSON読込
+            <input type="file" id="directJsonUploadInput" accept=".json,application/json" class="hidden" />
+          </label>
+        </div>
+
+        <!-- 2x2 KPI Grid -->
+        <div class="kpi-grid">
+          <!-- 1. 今日の回答数 -->
+          <div class="kpi-card">
+            <div class="kpi-top">
+              <span class="kpi-label">今日の回答数</span>
+              <span id="kpiTodayBadge" class="kpi-pill pill-emerald">0%</span>
+            </div>
+            <div class="kpi-value-row">
+              <span id="kpiTodayCount" class="kpi-num" style="color:#34d399;">0</span>
+              <span class="kpi-unit">問</span>
+            </div>
+            <div class="progress-track">
+              <div id="kpiTodayBar" class="progress-fill" style="width:0%; background:#10b981;"></div>
+            </div>
+          </div>
+
+          <!-- 2. 1日あたり目標 -->
+          <div class="kpi-card">
+            <div class="kpi-top">
+              <span class="kpi-label">1日あたり目標</span>
+              <span class="kpi-pill pill-sky">ノルマ</span>
+            </div>
+            <div class="kpi-value-row">
+              <span id="kpiDailyTarget" class="kpi-num" style="color:#38bdf8;">0</span>
+              <span class="kpi-unit">問/日</span>
+            </div>
+            <div id="kpiTodayRemainQuota" class="kpi-foot">今日あと <strong>0</strong> 問</div>
+          </div>
+
+          <!-- 3. 残り問題数 -->
+          <div class="kpi-card">
+            <div class="kpi-top">
+              <span class="kpi-label">残り問題数</span>
+              <span id="kpiTotalGoalLabel" class="kpi-pill pill-muted">計 1500 問</span>
+            </div>
+            <div class="kpi-value-row">
+              <span id="kpiRemainingCount" class="kpi-num">0</span>
+              <span class="kpi-unit">問</span>
+            </div>
+            <div id="kpiCompletedSub" class="kpi-foot">完了 <strong>0</strong> 問</div>
+          </div>
+
+          <!-- 4. 試験まで残り日数 -->
+          <div class="kpi-card">
+            <div class="kpi-top">
+              <span class="kpi-label">試験まで残り日数</span>
+              <span class="kpi-pill pill-amber">本番まで</span>
+            </div>
+            <div class="kpi-value-row">
+              <span id="kpiDaysLeft" class="kpi-num" style="color:#fbbf24;">0</span>
+              <span class="kpi-unit">日</span>
+            </div>
+            <div id="kpiTomorrowPace" class="kpi-foot">明日以降 <strong>0.0</strong> 問/日</div>
+          </div>
+        </div>
+
+        <!-- Overall 3-Lap Progress Bar -->
+        <div class="overall-card">
+          <div class="overall-header">
+            <span style="color:var(--text-sub);">全体の周回達成率</span>
+            <span id="kpiOverallPct" style="color:#a5b4fc; font-weight:900;">0%</span>
+          </div>
+          <div class="progress-track" style="height:9px; margin-top:0;">
+            <div id="kpiOverallBar" class="progress-fill" style="width:0%; background:linear-gradient(90deg, #6366f1, #10b981);"></div>
+          </div>
+        </div>
+
+        <!-- Interrupted Session Quick Notice -->
+        <div id="topPausedBanner" class="paused-banner hidden">
+          <div id="topPausedText" class="paused-banner-text">中断中のジャンルがあります</div>
+          <button type="button" id="topQuickResumeBtn" class="btn-amber-sm">続きから</button>
+        </div>
+      </div>
+
+      <!-- Bottom Primary CTA -->
+      <div style="padding-top:8px;">
+        <button type="button" id="goGenreSelectBtn" class="cta-primary">
+          <span>問題ジャンル選択へ</span>
+          <span>→</span>
+        </button>
+        <div class="top-footer-links">
+          <span id="topCategoryCountText">全11ジャンル</span>
+          <button type="button" id="topOpenHistoryBtn" class="link-btn">学習ログ・バックアップ →</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- =========================================================
+         SCREEN 2: Genre Selection Screen
+         ========================================================= -->
+    <section id="screenGenres" class="hidden">
+      <div class="screen-nav">
+        <button type="button" id="backToTopBtn" class="back-btn">← TOPへ</button>
+        <div class="screen-heading">問題ジャンル選択</div>
+        <div style="font-size:11px; font-weight:800; color:#34d399;" id="genreNavTodayBadge">今日 0問</div>
+      </div>
+
+      <!-- Lv Filter Pills -->
+      <div class="filter-scroll" id="lvFilterBar" role="group" aria-label="Lv絞り込み">
+        <button type="button" class="lv-chip active" data-lv="all">すべて</button>
+        <button type="button" class="lv-chip" data-lv="lv1">Lv1 (〜49%)</button>
+        <button type="button" class="lv-chip" data-lv="lv2">Lv2 (50〜69%)</button>
+        <button type="button" class="lv-chip" data-lv="lv3">Lv3 (70〜89%)</button>
+        <button type="button" class="lv-chip" data-lv="lv4">Lv4 (90%〜)</button>
+      </div>
+
+      <!-- Multi-select toolbar -->
+      <div class="select-toolbar">
+        <span>カード選択で開始 / 左枠で複数選択</span>
+        <div class="select-toolbar-btns">
+          <button type="button" id="selectVisibleAllBtn" class="link-btn" style="padding:2px;">表示中を全選択</button>
+          <button type="button" id="clearSelectionBtn" class="link-btn" style="color:var(--text-sub); padding:2px;">解除</button>
+        </div>
+      </div>
+
+      <!-- Dynamic JSON Categories List -->
+      <div id="genreListContainer" class="genre-list"></div>
+
+      <!-- Sticky Bottom Multi-Select Action Bar -->
+      <div id="stickyMixBar" class="sticky-mix-bar hidden">
+        <div class="sticky-mix-inner">
+          <button type="button" id="discardPausedSelectedBtn" class="btn-clear-paused">中断データを破棄</button>
+          <button type="button" id="startSelectedMixBtn" class="btn-start-mix">選択した 0 ジャンルをミックス出題</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- =========================================================
+         SCREEN 3: Quiz Play Screen (Shuffled & 4-Choice)
+         ========================================================= -->
+    <section id="screenPlay" class="hidden">
+      <div class="play-top-bar">
+        <button type="button" id="interruptAndExitBtn" class="back-btn">中断して一覧へ</button>
+        <div class="play-status">
+          <span id="playModeBadge" class="kpi-pill pill-primary">シャッフル周回</span>
+          <span id="playProgressCounter" class="play-counter">1 / 50問目</span>
+        </div>
+      </div>
+
+      <div class="progress-track" style="height:6px; margin-top:0;">
+        <div id="playProgressBar" class="progress-fill" style="width:0%; background:#6366f1;"></div>
+      </div>
+
+      <div class="quiz-card">
+        <div class="quiz-meta">
+          <span id="playCurrentGenreName" class="quiz-genre-label">カテゴリ名</span>
+          <span id="playSeqLabel" class="quiz-qnum-label">第 1 / 50 問</span>
+        </div>
+
+        <p id="playQuestionText" class="quiz-question-text"></p>
+
+        <div id="playOptionsContainer" class="options-stack"></div>
+
+        <!-- Explanation & Next Button (appears after tapping option) -->
+        <div id="playExplanationBox" class="explanation-box hidden">
+          <div class="verdict-row">
+            <span id="playVerdictText">○ 正解！</span>
+            <span id="playCorrectChoiceText" style="font-size:12px; color:var(--text-sub);"></span>
+          </div>
+          <p id="playExplanationText" class="explanation-body"></p>
+          <button type="button" id="playNextBtn" class="btn-next-q">次の問題へ →</button>
+        </div>
+      </div>
+
+      <div class="play-foot">
+        <span>今回の誤答: <strong id="playSessionMissedCount" style="color:#fb7185;">0</strong> 問</span>
+        <span>今日の回答数: <strong id="playSessionTodayCount" style="color:#34d399;">0</strong> 問</span>
+      </div>
+    </section>
+
+    <!-- =========================================================
+         SCREEN 4: Auto Result Screen
+         ========================================================= -->
+    <section id="screenResult" class="hidden">
+      <div class="result-wrap">
+        <!-- 100% Correct Banner -->
+        <div id="resultClearBanner" class="clear-banner hidden">
+          <span class="clear-badge">ALL CORRECT</span>
+          <div class="clear-title">Clear！</div>
+          <p id="resultClearSub" style="margin:0; font-size:13px; opacity:0.95;">全問正解を達成しました！</p>
+        </div>
+
+        <!-- Missed > 0 Banner -->
+        <div id="resultWrongBanner" class="wrong-banner hidden">
+          <span class="kpi-pill pill-amber">ラウンド完了</span>
+          <h2 style="margin:8px 0 4px; font-size:20px; font-weight:900;">あと少しで全問正解！</h2>
+          <p id="resultWrongSub" style="margin:0; font-size:12px; color:var(--text-sub);">間違えた問題だけを再シャッフルして復習できます。</p>
+        </div>
+
+        <!-- Score Summary -->
+        <div class="score-grid">
+          <div>
+            <div class="score-label">出題数</div>
+            <div id="resTotalNum" class="score-val">0</div>
+          </div>
+          <div>
+            <div class="score-label">正解数</div>
+            <div id="resCorrectNum" class="score-val" style="color:#34d399;">0</div>
+          </div>
+          <div>
+            <div class="score-label">正答率</div>
+            <div id="resAccuracyPct" class="score-val" style="color:#a5b4fc;">0%</div>
+          </div>
+        </div>
+
+        <!-- Missed Questions List -->
+        <div id="resMissedCard" class="missed-list-card hidden">
+          <div class="missed-list-title">間違えた問題一覧</div>
+          <div id="resMissedItems"></div>
+        </div>
+
+        <!-- Actions when missed > 0 (TWO buttons) -->
+        <div id="resActionsWithWrong" class="result-actions-2 hidden">
+          <button type="button" id="resBackListWrongBtn" class="btn-secondary-lg">一覧に戻る</button>
+          <button type="button" id="resRetryWrongBtn" class="btn-retry-lg">間違えた問題を再周回</button>
+        </div>
+
+        <!-- Action when missed === 0 (ONE button only) -->
+        <div id="resActionsAllClear" class="hidden">
+          <button type="button" id="resBackListClearBtn" class="btn-clear-lg">一覧に戻る</button>
+        </div>
+      </div>
+    </section>
+
+  </main>
+
+  <!-- =========================================================
+       MODAL 1: Resume Choice Modal
+       ========================================================= -->
+  <div id="resumeModal" class="modal-backdrop hidden">
+    <div class="modal-panel">
+      <div class="modal-head">
+        <div>
+          <span class="kpi-pill pill-amber">中断データあり</span>
+          <h3 id="resumeModalTitle" class="modal-title">カテゴリ名</h3>
+          <p id="resumeModalDesc" style="margin:6px 0 0; font-size:12px; color:var(--text-sub);">中断中 12/50問目</p>
+        </div>
+        <button type="button" id="closeResumeModalBtn" class="icon-btn" aria-label="閉じる">✕</button>
+      </div>
+      <div class="modal-stack">
+        <button type="button" id="resumeContinueBtn" class="cta-primary" style="min-height:48px; font-size:14px;">
+          続きから再開
+        </button>
+        <button type="button" id="resumeRestartBtn" class="btn-secondary-lg" style="width:100%;">
+          はじめから（再シャッフル）
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- =========================================================
+       MODAL 2: Settings, Daily History & Backup
+       ========================================================= -->
+  <div id="settingsModal" class="modal-backdrop hidden">
+    <div class="modal-panel">
+      <div class="modal-head">
+        <div>
+          <span class="kpi-pill pill-primary">学習管理</span>
+          <h3 class="modal-title">学習ログ・バックアップ・JSON読込</h3>
+        </div>
+        <button type="button" id="closeSettingsModalBtn" class="icon-btn" aria-label="閉じる">✕</button>
+      </div>
+
+      <div class="modal-stack">
+        <div>
+          <div style="font-size:12px; font-weight:800; color:var(--text-sub); margin-bottom:6px;">直近7日間の回答数</div>
+          <div id="recentLogsGrid" class="log-7days"></div>
+        </div>
+
+        <div>
+          <div style="font-size:12px; font-weight:800; color:var(--text-sub); margin-bottom:6px;">問題JSONファイル手動読込（questions_500.json）</div>
+          <label class="btn-secondary-lg" style="display:flex; align-items:center; justify-content:center; width:100%; cursor:pointer;">
+            📂 JSONファイルを選択して読み込む
+            <input type="file" id="modalJsonUploadInput" accept=".json,application/json" class="hidden" />
+          </label>
+        </div>
+
+        <div>
+          <div style="font-size:12px; font-weight:800; color:var(--text-sub); margin-bottom:6px;">学習進捗のバックアップ</div>
+          <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px;">
+            <button type="button" id="exportProgressBtn" class="btn-secondary-lg">エクスポート</button>
+            <label class="btn-secondary-lg" style="display:flex; align-items:center; justify-content:center; cursor:pointer;">
+              インポート
+              <input type="file" id="importProgressInput" accept=".json,application/json" class="hidden" />
+            </label>
+          </div>
+        </div>
+
+        <button type="button" id="resetProgressBtn" class="btn-clear-paused" style="width:100%; margin-top:4px;">
+          学習履歴・進捗データをすべてリセット
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <script>
+    (function () {
+      const STORAGE_KEY = 'g_kentei_quiz_app_v3';
+      const DEFAULT_EXAM_DATE = '2027-01-16';
+      const ANSWER_LETTERS = ['A', 'B', 'C', 'D'];
+
+      // Built-in fallback sample questions (used ONLY if fetch('./questions_500.json') fails)
+      const BUILTIN_FALLBACK_QUESTIONS = [
+        { id: 1, category: 'AIの歴史・基礎 (1/2)', question: '1956年のダートマス会議で「Artificial Intelligence」という言葉を提唱した人物はどれか。', options: ['フランク・ローゼンブラット', 'マービン・ミンスキー', 'ジョン・マッカーシー', 'アラン・チューリング'], answer: 'C', explanation: 'ジョン・マッカーシーがダートマス会議の提案書で初めてArtificial Intelligenceの語を用いた。' },
+        { id: 2, category: 'AIの歴史・基礎 (1/2)', question: '機械が人間と区別がつかないほど知的に振る舞えるかを判定するテストはどれか。', options: ['中国語の部屋', 'フレーム問題', 'シンボルグラウンディング問題', 'チューリングテスト'], answer: 'D', explanation: 'アラン・チューリングが1950年の論文で提案した思考実験。' },
+        { id: 102, category: 'AIの歴史・基礎 (2/2)', question: '外部環境からの入力を持たず、自発的な記憶想起や最適化問題を解くために使われる全結合型の再帰ニューラルネットワークはどれか。', options: ['ホップフィールドネットワーク', 'AlexNet', 'YOLO', 'LeNet'], answer: 'A', explanation: '連想記憶モデルとして知られ、ジョン・ホップフィールドは2024年ノーベル物理学賞を受賞した。' },
+        { id: 26, category: '機械学習 (1/3)', question: '正解ラベル付きのデータを用いて入力から出力への写像を学習する枠組みはどれか。', options: ['教師あり学習', '教師なし学習', '強化学習', '自己教師あり学習'], answer: 'A', explanation: '分類や回帰問題が代表例。' },
+        { id: 69, category: '機械学習 (2/3)', question: '強化学習において、ある状態から将来にわたって得られる報酬の割引合計の期待値を表す関数はどれか。', options: ['状態価値関数', '損失関数', '活性化関数', 'カーネル関数'], answer: 'A', explanation: '割引率γを用いて将来の報酬の重みを調整する。' },
+        { id: 357, category: '機械学習 (3/3)', question: '決定木における情報利得（Information Gain）の計算で用いられる、データの乱雑さを測る尺度はどれか。', options: ['ユークリッド距離', '相関係数', 'コサイン類似度', 'エントロピー（またはジニ不純度）'], answer: 'D', explanation: '分割前後でエントロピーが最も大きく減少する特徴量と閾値を選ぶ。' },
+        { id: 186, category: 'DL基礎・評価計算', question: 'ディープラーニングの学習で、訓練損失は順調に下がっているのに検証損失が途中から上昇し始めた場合、最も適切な対処はどれか。', options: ['学習率を100倍にする', 'モデルの層数をさらに10倍増やす', 'ドロップアウトの強化や正則化、Early Stoppingの導入', '正則化項をすべて削除する'], answer: 'C', explanation: '典型的な過学習の兆候であるため、正則化や早期終了で対処する。' },
+        { id: 121, category: 'CNN・画像認識', question: '畳み込み層とプーリング層で抽出した特徴マップを1次元ベクトルに変換し、全結合層へ渡す前に全チャネルごとの平均値を1つの値に集約する手法はどれか。', options: ['Max Pooling', 'Global Average Pooling（GAP）', 'Batch Normalization', 'Zero Padding'], answer: 'B', explanation: '全結合層のパラメータ数を大幅に削減し過学習を防ぐ。' },
+        { id: 136, category: '自然言語処理・LLM (1/2)', question: 'サブワード分割アルゴリズムの一つで、頻出する文字ペアを反復的に結合して語彙を構築する手法はどれか。', options: ['TF-IDF', 'ステミング', 'N-gram', 'BPE（Byte Pair Encoding）'], answer: 'D', explanation: 'GPTシリーズをはじめ多くのLLMのトークナイザで採用されている。' },
+        { id: 295, category: '自然言語処理・LLM (2/2)', question: 'Transformerにおいて、EncoderとDecoderの両方を備え、Encoderの出力をKey・ValueとしてDecoderのQueryと結びつける注意機構はどれか。', options: ['Causal Attention', 'Linear Attention', 'Cross-Attention（交差注意機構）', 'Self-Attention（自己注意機構）'], answer: 'C', explanation: '機械翻訳や画像キャプション生成など、異なるモダリティや系列間の対応付けを行う。' },
+        { id: 236, category: '法律・倫理・ガバナンス', question: '著作権法第30条の4の「非享受目的」の例外規定において、特定のクリエイターの画風や作風をそのまま模倣した生成物を大量に作る目的で学習させる行為はどのように解釈されるか。', options: ['享受目的が併存する（または利益を不当に害する）として第30条の4の対象外となる可能性が高い', '商標権の登録が義務付けられる', 'いかなる場合も無条件で完全に合法である', '特許法によって自動的に保護される'], answer: 'A', explanation: '文化庁「AIと著作権に関する考え方について」でも示されている重要な論点。' },
+        { id: 76, category: '数学・統計・応用・MLOps', question: 'データ全体のばらつきを表す指標で、各データと平均値の差の二乗の平均はどれか。', options: ['中央値', '分散', '四分位範囲', '最頻値'], answer: 'B', explanation: '分散の正の平方根が標準偏差となる。' }
+      ];
+
+      // Runtime Question Bank (extracted directly in order of appearance from JSON)
+      let allQuestions = [];
+      let genres = []; // [{ name: string, questions: [...] }]
+      let questionById = new Map();
+
+      // Persisted State (`g_kentei_quiz_app_v3`)
+      let appState = {
+        examDate: DEFAULT_EXAM_DATE,
+        targetLaps: 3,
+        lastDate: getLocalDateStr(),
+        todayCount: 0,
+        history: {}, // { 'YYYY-MM-DD': number }
+        questionHistory: {}, // { [qId]: ['ok'|'ng', ...] (max 3) }
+        categoryProgress: {} // { [categoryName]: { completedLaps: number, normalAnsweredIds: number[], paused: object|null } }
+      };
+
+      // Transient UI & Session State
+      let currentScreen = 'top';
+      let selectedLevels = new Set(); // empty = 'all' ("すべて")
+      let checkedCategories = new Set();
+      let pendingResumeCategory = null;
+      let activeSession = null;
+
+      // Utility: Local Date String 'YYYY-MM-DD'
+      function getLocalDateStr(date = new Date()) {
+        const y = date.getFullYear();
+        const m = String(date.getMonth() + 1).padStart(2, '0');
+        const d = String(date.getDate()).padStart(2, '0');
+        return `${y}-${m}-${d}`;
+      }
+
+      // Utility: Days remaining until examDate (at least 1 for division safety)
+      function getDaysRemaining() {
+        const todayStr = getLocalDateStr();
+        const [ty, tm, td] = todayStr.split('-').map(Number);
+        const [ey, em, ed] = (appState.examDate || DEFAULT_EXAM_DATE).split('-').map(Number);
+        const todayUtc = Date.UTC(ty, tm - 1, td);
+        const examUtc = Date.UTC(ey, em - 1, ed);
+        const diffDays = Math.ceil((examUtc - todayUtc) / (1000 * 60 * 60 * 24));
+        return Math.max(0, diffDays);
+      }
+
+      // Utility: Fisher-Yates Shuffle
+      function shuffleArray(arr) {
+        const copy = [...arr];
+        for (let i = copy.length - 1; i > 0; i--) {
+          const j = Math.floor(Math.random() * (i + 1));
+          [copy[i], copy[j]] = [copy[j], copy[i]];
+        }
+        return copy;
+      }
+
+      // Utility: Toast Notification
+      let toastTimer = null;
+      function showToast(msg) {
+        const el = document.getElementById('toast');
+        el.textContent = msg;
+        el.classList.remove('hidden');
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => {
+          el.classList.add('hidden');
+        }, 2400);
+      }
+
+      // Persistence: Load & Save
+      function loadState() {
+        try {
+          const raw = localStorage.getItem(STORAGE_KEY);
+          if (raw) {
+            const parsed = JSON.parse(raw);
+            appState = {
+              ...appState,
+              ...parsed,
+              history: parsed.history || {},
+              questionHistory: parsed.questionHistory || {},
+              categoryProgress: parsed.categoryProgress || {}
+            };
+          }
+        } catch (err) {
+          console.warn('Failed to load state:', err);
+        }
+        syncDailyRollover();
+      }
+
+      function saveState() {
+        try {
+          localStorage.setItem(STORAGE_KEY, JSON.stringify(appState));
+        } catch (err) {
+          console.warn('Failed to save state:', err);
+        }
+      }
+
+      function syncDailyRollover() {
+        const today = getLocalDateStr();
+        if (appState.lastDate !== today) {
+          if (appState.lastDate && appState.todayCount > 0) {
+            appState.history[appState.lastDate] = (appState.history[appState.lastDate] || 0) + appState.todayCount;
+          }
+          appState.lastDate = today;
+          appState.todayCount = 0;
+          saveState();
+        }
+      }
+
+      function incrementTodayCount(delta = 1) {
+        syncDailyRollover();
+        appState.todayCount += delta;
+        const today = getLocalDateStr();
+        appState.history[today] = appState.todayCount;
+        saveState();
+      }
+
+      // Question Bank Construction (Dynamic from JSON categories)
+      function applyQuestionsData(rawList, sourceLabel) {
+        const valid = (Array.isArray(rawList) ? rawList : []).filter(item =>
+          item && typeof item.question === 'string' && Array.isArray(item.options) && item.options.length >= 2
+        ).map((item, idx) => ({
+          id: item.id !== undefined ? item.id : idx + 1,
+          category: String(item.category || '未分類').trim(),
+          question: String(item.question).trim(),
+          options: item.options.map(o => String(o)),
+          answer: String(item.answer || 'A').trim().toUpperCase(),
+          explanation: String(item.explanation || '')
+        }));
+
+        if (valid.length === 0) {
+          showToast('有効な問題データが見つかりませんでした');
+          return false;
+        }
+
+        allQuestions = valid;
+        questionById = new Map();
+        const catMap = new Map();
+
+        allQuestions.forEach(q => {
+          questionById.set(q.id, q);
+          if (!catMap.has(q.category)) {
+            catMap.set(q.category, []);
+          }
+          catMap.get(q.category).push(q);
+        });
+
+        genres = Array.from(catMap.entries()).map(([name, questions]) => ({
+          name,
+          questions
+        }));
+
+        // Ensure progress entry exists for every category
+        genres.forEach(g => {
+          if (!appState.categoryProgress[g.name]) {
+            appState.categoryProgress[g.name] = {
+              completedLaps: 0,
+              normalAnsweredIds: [],
+              paused: null
+            };
+          }
+        });
+
+        document.getElementById('dataSourceStatus').textContent = `${sourceLabel}（${allQuestions.length}問 / ${genres.length}ジャンル）`;
+        saveState();
+        renderAll();
+        return true;
+      }
+
+      async function initQuestionBank() {
+        try {
+          const res = await fetch('./questions_500.json', { cache: 'no-cache' });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const data = await res.json();
+          if (applyQuestionsData(data, 'questions_500.json')) {
+            document.getElementById('fallbackUploadBar').classList.add('hidden');
+            return;
+          }
+        } catch (err) {
+          console.info('Fallback to built-in questions:', err);
+        }
+        applyQuestionsData(BUILTIN_FALLBACK_QUESTIONS, '内蔵サンプル');
+        document.getElementById('fallbackUploadBar').classList.remove('hidden');
+      }
+
+      // Compute Genre Mastery Level (Lv1..Lv4) from recent up-to-3 attempts per question
+      function getGenreLvInfo(genre) {
+        let totalWeight = 0;
+        let attemptedCount = 0;
+
+        genre.questions.forEach(q => {
+          const hist = appState.questionHistory[q.id];
+          if (Array.isArray(hist) && hist.length > 0) {
+            attemptedCount++;
+            const okCount = hist.filter(r => r === 'ok').length;
+            totalWeight += okCount / hist.length;
+          }
+        });
+
+        if (attemptedCount === 0) {
+          return { lv: 'lv1', label: 'Lv1 (未着手)', pct: 0, pillClass: 'pill-muted' };
+        }
+
+        const pct = Math.round((totalWeight / genre.questions.length) * 100);
+        if (pct >= 90) return { lv: 'lv4', label: `Lv4 (${pct}%)`, pct, pillClass: 'pill-emerald' };
+        if (pct >= 70) return { lv: 'lv3', label: `Lv3 (${pct}%)`, pct, pillClass: 'pill-sky' };
+        if (pct >= 50) return { lv: 'lv2', label: `Lv2 (${pct}%)`, pct, pillClass: 'pill-amber' };
+        return { lv: 'lv1', label: `Lv1 (${pct}%)`, pct, pillClass: 'pill-rose' };
+      }
+
+      // Screen Switching
+      function showScreen(screenName) {
+        currentScreen = screenName;
+        ['screenTop', 'screenGenres', 'screenPlay', 'screenResult'].forEach(id => {
+          document.getElementById(id).classList.add('hidden');
+        });
+        if (screenName === 'top') {
+          document.getElementById('screenTop').classList.remove('hidden');
+          renderTopScreen();
+        } else if (screenName === 'genres') {
+          document.getElementById('screenGenres').classList.remove('hidden');
+          renderGenreScreen();
+        } else if (screenName === 'play') {
+          document.getElementById('screenPlay').classList.remove('hidden');
+        } else if (screenName === 'result') {
+          document.getElementById('screenResult').classList.remove('hidden');
+        }
+        window.scrollTo({ top: 0, behavior: 'instant' });
+      }
+
+      // Render Screen 1: TOP Dashboard
+      function renderTopScreen() {
+        syncDailyRollover();
+        document.getElementById('examDateInput').value = appState.examDate || DEFAULT_EXAM_DATE;
+        document.getElementById('targetLapsSelect').value = String(appState.targetLaps || 3);
+
+        const targetLaps = Number(appState.targetLaps) || 3;
+        const totalQuestions = allQuestions.length;
+        const totalGoal = totalQuestions * targetLaps;
+
+        let completedTotal = 0;
+        let firstPausedGenre = null;
+
+        genres.forEach(g => {
+          const prog = appState.categoryProgress[g.name] || { completedLaps: 0, normalAnsweredIds: [], paused: null };
+          const gTotal = g.questions.length;
+          const cappedLaps = Math.min(prog.completedLaps, targetLaps);
+          const inLapDone = prog.completedLaps < targetLaps ? Math.min((prog.normalAnsweredIds || []).length, gTotal) : 0;
+          completedTotal += cappedLaps * gTotal + inLapDone;
+
+          if (!firstPausedGenre && prog.paused && Array.isArray(prog.paused.queue) && prog.paused.index < prog.paused.queue.length) {
+            firstPausedGenre = { genre: g, paused: prog.paused };
+          }
+        });
+
+        completedTotal = Math.min(completedTotal, totalGoal);
+        const remainingTotal = Math.max(0, totalGoal - completedTotal);
+        const daysLeft = getDaysRemaining();
+        const effectiveDays = Math.max(1, daysLeft);
+
+        // Include today's already solved count in today's starting quota calculation
+        const quotaBase = remainingTotal + appState.todayCount;
+        const dailyTarget = Math.ceil(quotaBase / effectiveDays);
+        const todayRemain = Math.max(0, dailyTarget - appState.todayCount);
+        const todayPct = dailyTarget > 0 ? Math.min(100, Math.round((appState.todayCount / dailyTarget) * 100)) : 100;
+        const tomorrowDays = Math.max(1, daysLeft - 1);
+        const tomorrowPace = daysLeft > 1 ? (remainingTotal / tomorrowDays).toFixed(1) : remainingTotal.toFixed(1);
+        const overallPct = totalGoal > 0 ? Math.min(100, Math.round((completedTotal / totalGoal) * 100)) : 0;
+
+        document.getElementById('kpiTodayCount').textContent = appState.todayCount;
+        document.getElementById('kpiTodayBadge').textContent = `${todayPct}%`;
+        document.getElementById('kpiTodayBar').style.width = `${todayPct}%`;
+
+        document.getElementById('kpiDailyTarget').textContent = dailyTarget;
+        document.getElementById('kpiTodayRemainQuota').innerHTML = todayRemain === 0
+          ? `<strong style="color:#34d399;">今日のノルマ達成！</strong>`
+          : `今日あと <strong>${todayRemain}</strong> 問`;
+
+        document.getElementById('kpiTotalGoalLabel').textContent = `計 ${totalGoal} 問`;
+        document.getElementById('kpiRemainingCount').textContent = remainingTotal;
+        document.getElementById('kpiCompletedSub').innerHTML = `完了 <strong>${completedTotal}</strong> 問`;
+
+        document.getElementById('kpiDaysLeft').textContent = daysLeft;
+        document.getElementById('kpiTomorrowPace').innerHTML = `明日以降 <strong>${tomorrowPace}</strong> 問/日`;
+
+        document.getElementById('kpiOverallPct').textContent = `${overallPct}%`;
+        document.getElementById('kpiOverallBar').style.width = `${overallPct}%`;
+        document.getElementById('topCategoryCountText').textContent = `全${genres.length}ジャンル（${totalQuestions}問）`;
+
+        const pausedBanner = document.getElementById('topPausedBanner');
+        if (firstPausedGenre) {
+          const p = firstPausedGenre.paused;
+          const label = p.isRetry ? '再周回中断' : '中断中';
+          document.getElementById('topPausedText').textContent = `${label}：${firstPausedGenre.genre.name}（${p.index + 1}/${p.queue.length}問目）`;
+          pausedBanner.classList.remove('hidden');
+          pausedBanner.dataset.category = firstPausedGenre.genre.name;
+        } else {
+          pausedBanner.classList.add('hidden');
+        }
+      }
+
+      // Render Screen 2: Genre Selection
+      function renderGenreScreen() {
+        syncDailyRollover();
+        document.getElementById('genreNavTodayBadge').textContent = `今日 ${appState.todayCount}問`;
+
+        const isAllSelected = selectedLevels.size === 0;
+        document.querySelectorAll('#lvFilterBar .lv-chip').forEach(btn => {
+          const lv = btn.dataset.lv;
+          if (lv === 'all') {
+            btn.classList.toggle('active', isAllSelected);
+          } else {
+            btn.classList.toggle('active', !isAllSelected && selectedLevels.has(lv));
+          }
+        });
+
+        const listEl = document.getElementById('genreListContainer');
+        listEl.innerHTML = '';
+
+        const filteredGenres = genres.filter(g => {
+          if (isAllSelected) return true;
+          return selectedLevels.has(getGenreLvInfo(g).lv);
+        });
+
+        if (filteredGenres.length === 0) {
+          listEl.innerHTML = `<div class="overall-card" style="text-align:center; color:var(--text-sub); padding:24px;">選択中のレベル条件に一致するジャンルがありません。</div>`;
+        } else {
+          const targetLaps = Number(appState.targetLaps) || 3;
+          filteredGenres.forEach(g => {
+            const prog = appState.categoryProgress[g.name] || { completedLaps: 0, normalAnsweredIds: [], paused: null };
+            const lvInfo = getGenreLvInfo(g);
+            const isChecked = checkedCategories.has(g.name);
+            const currentLapDisplay = Math.min(prog.completedLaps + 1, targetLaps);
+            const lapDone = prog.completedLaps >= targetLaps;
+
+            const card = document.createElement('div');
+            card.className = `genre-card${isChecked ? ' checked' : ''}`;
+
+            let pausedHtml = '';
+            if (prog.paused && Array.isArray(prog.paused.queue) && prog.paused.index < prog.paused.queue.length) {
+              const pPrefix = prog.paused.isRetry ? '再周回中断' : '中断中';
+              pausedHtml = `<span class="kpi-pill pill-amber">${pPrefix} ${prog.paused.index + 1}/${prog.paused.queue.length}問目</span>`;
+            }
+
+            const lapBadge = lapDone
+              ? `<span class="kpi-pill pill-emerald">${targetLaps}周達成</span>`
+              : `<span style="color:#a5b4fc;">${currentLapDisplay}/${targetLaps}周目</span>`;
+
+            card.innerHTML = `
+              <label class="genre-check-area" aria-label="${g.name}を選択">
+                <input type="checkbox" ${isChecked ? 'checked' : ''} />
+              </label>
+              <button type="button" class="genre-body-btn">
+                <div class="genre-info">
+                  <div class="genre-title-row">
+                    <span class="genre-name">${escapeHtml(g.name)}</span>
+                    <span class="kpi-pill ${lvInfo.pillClass}" style="flex-shrink:0;">${lvInfo.label}</span>
+                  </div>
+                  <div class="genre-meta-row">
+                    <span>全${g.questions.length}問</span>
+                    <span>•</span>
+                    ${lapBadge}
+                    ${pausedHtml}
+                  </div>
+                </div>
+                <span class="chevron">›</span>
+              </button>
+            `;
+
+            const checkbox = card.querySelector('input[type="checkbox"]');
+            checkbox.addEventListener('change', () => {
+              if (checkbox.checked) {
+                checkedCategories.add(g.name);
+              } else {
+                checkedCategories.delete(g.name);
+              }
+              renderGenreScreen();
+            });
+
+            const bodyBtn = card.querySelector('.genre-body-btn');
+            bodyBtn.addEventListener('click', () => {
+              handleGenreCardTap(g.name);
+            });
+
+            listEl.appendChild(card);
+          });
+        }
+
+        // Update Sticky Mix Bar
+        const mixBar = document.getElementById('stickyMixBar');
+        if (checkedCategories.size > 0) {
+          mixBar.classList.remove('hidden');
+          document.getElementById('startSelectedMixBtn').textContent = `選択した ${checkedCategories.size} ジャンルをミックス出題`;
+        } else {
+          mixBar.classList.add('hidden');
+        }
+      }
+
+      function handleGenreCardTap(categoryName) {
+        const prog = appState.categoryProgress[categoryName];
+        if (prog && prog.paused && Array.isArray(prog.paused.queue) && prog.paused.index < prog.paused.queue.length) {
+          pendingResumeCategory = categoryName;
+          const p = prog.paused;
+          const prefix = p.isRetry ? '再周回中断' : '中断中';
+          document.getElementById('resumeModalTitle').textContent = categoryName;
+          document.getElementById('resumeModalDesc').textContent = `${prefix} ${p.index + 1}/${p.queue.length}問目 から再開できます。`;
+          document.getElementById('resumeModal').classList.remove('hidden');
+          return;
+        }
+        startSingleGenreSession(categoryName);
+      }
+
+      function startSingleGenreSession(categoryName) {
+        const genre = genres.find(g => g.name === categoryName);
+        if (!genre) return;
+
+        const prog = appState.categoryProgress[categoryName] || { completedLaps: 0, normalAnsweredIds: [], paused: null };
+        prog.paused = null;
+        prog.normalAnsweredIds = [];
+        appState.categoryProgress[categoryName] = prog;
+        saveState();
+
+        const queueIds = shuffleArray(genre.questions.map(q => q.id));
+        activeSession = {
+          mode: 'single',
+          categoryName,
+          categoryNames: [categoryName],
+          isRetry: false,
+          queue: queueIds,
+          index: 0,
+          missedIds: [],
+          correctCount: 0,
+          answeredCurrent: false
+        };
+        persistSinglePauseState();
+        openPlayScreen();
+      }
+
+      function resumePausedSingleSession(categoryName) {
+        const prog = appState.categoryProgress[categoryName];
+        if (!prog || !prog.paused) {
+          startSingleGenreSession(categoryName);
+          return;
+        }
+        const p = prog.paused;
+        activeSession = {
+          mode: 'single',
+          categoryName,
+          categoryNames: [categoryName],
+          isRetry: Boolean(p.isRetry),
+          queue: [...p.queue],
+          index: p.index,
+          missedIds: [...(p.missedIds || [])],
+          correctCount: Number(p.correctCount) || 0,
+          answeredCurrent: false
+        };
+        openPlayScreen();
+      }
+
+      function startMultiGenreMixSession(categoryNames) {
+        const pool = [];
+        categoryNames.forEach(name => {
+          const g = genres.find(item => item.name === name);
+          if (g) {
+            g.questions.forEach(q => pool.push(q.id));
+          }
+        });
+        if (pool.length === 0) return;
+
+        activeSession = {
+          mode: 'mix',
+          categoryName: `${categoryNames.length}ジャンルミックス`,
+          categoryNames: [...categoryNames],
+          isRetry: false,
+          queue: shuffleArray(pool),
+          index: 0,
+          missedIds: [],
+          correctCount: 0,
+          answeredCurrent: false
+        };
+        openPlayScreen();
+      }
+
+      function startRetryMissedSession(prevSession) {
+        if (!prevSession || prevSession.missedIds.length === 0) return;
+        const retryQueue = shuffleArray(prevSession.missedIds);
+
+        activeSession = {
+          mode: prevSession.mode,
+          categoryName: prevSession.categoryName,
+          categoryNames: [...prevSession.categoryNames],
+          isRetry: true,
+          queue: retryQueue,
+          index: 0,
+          missedIds: [],
+          correctCount: 0,
+          answeredCurrent: false
+        };
+
+        if (activeSession.mode === 'single') {
+          persistSinglePauseState();
+        }
+        openPlayScreen();
+      }
+
+      function persistSinglePauseState() {
+        if (!activeSession || activeSession.mode !== 'single') return;
+        const prog = appState.categoryProgress[activeSession.categoryName];
+        if (!prog) return;
+        if (activeSession.index >= activeSession.queue.length) {
+          prog.paused = null;
+        } else {
+          prog.paused = {
+            isRetry: activeSession.isRetry,
+            queue: [...activeSession.queue],
+            index: activeSession.index,
+            missedIds: [...activeSession.missedIds],
+            correctCount: activeSession.correctCount
+          };
+        }
+        saveState();
+      }
+
+      // Render Screen 3: Play Question
+      function openPlayScreen() {
+        showScreen('play');
+        renderCurrentQuestion();
+      }
+
+      function renderCurrentQuestion() {
+        if (!activeSession) return;
+        const total = activeSession.queue.length;
+        const idx = activeSession.index;
+
+        if (idx >= total) {
+          completeActiveSession();
+          return;
+        }
+
+        const qId = activeSession.queue[idx];
+        const q = questionById.get(qId);
+        if (!q) {
+          activeSession.index++;
+          renderCurrentQuestion();
+          return;
+        }
+
+        activeSession.answeredCurrent = false;
+
+        const badgeEl = document.getElementById('playModeBadge');
+        if (activeSession.isRetry) {
+          badgeEl.textContent = '誤答再周回';
+          badgeEl.className = 'kpi-pill pill-amber';
+        } else if (activeSession.mode === 'mix') {
+          badgeEl.textContent = 'ミックス出題';
+          badgeEl.className = 'kpi-pill pill-sky';
+        } else {
+          badgeEl.textContent = 'シャッフル周回';
+          badgeEl.className = 'kpi-pill pill-primary';
+        }
+
+        document.getElementById('playProgressCounter').textContent = `${idx + 1} / ${total}問目`;
+        document.getElementById('playProgressBar').style.width = `${Math.round((idx / total) * 100)}%`;
+        document.getElementById('playCurrentGenreName').textContent = q.category;
+        document.getElementById('playSeqLabel').textContent = `問題ID #${q.id}`;
+        document.getElementById('playQuestionText').textContent = q.question;
+        document.getElementById('playSessionMissedCount').textContent = activeSession.missedIds.length;
+        document.getElementById('playSessionTodayCount').textContent = appState.todayCount;
+
+        const expBox = document.getElementById('playExplanationBox');
+        expBox.classList.add('hidden');
+        expBox.classList.remove('is-ok', 'is-ng');
+
+        const optsContainer = document.getElementById('playOptionsContainer');
+        optsContainer.innerHTML = '';
+
+        q.options.forEach((optText, optIdx) => {
+          const letter = ANSWER_LETTERS[optIdx] || String(optIdx + 1);
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'option-btn';
+          btn.dataset.letter = letter;
+          btn.innerHTML = `
+            <span class="option-letter">${letter}</span>
+            <span>${escapeHtml(optText)}</span>
+          `;
+          btn.addEventListener('click', () => handleAnswerSelect(letter));
+          optsContainer.appendChild(btn);
+        });
+      }
+
+      function handleAnswerSelect(chosenLetter) {
+        if (!activeSession || activeSession.answeredCurrent) return;
+        activeSession.answeredCurrent = true;
+
+        const qId = activeSession.queue[activeSession.index];
+        const q = questionById.get(qId);
+        const isCorrect = chosenLetter === q.answer;
+
+        // Highlight option buttons
+        document.querySelectorAll('#playOptionsContainer .option-btn').forEach(btn => {
+          btn.disabled = true;
+          const l = btn.dataset.letter;
+          if (l === q.answer) {
+            btn.classList.add('opt-correct');
+          } else if (l === chosenLetter && !isCorrect) {
+            btn.classList.add('opt-wrong');
+          } else {
+            btn.classList.add('opt-dim');
+          }
+        });
+
+        // Update per-question recent history (last 3)
+        const prevHist = appState.questionHistory[q.id] || [];
+        appState.questionHistory[q.id] = [...prevHist, isCorrect ? 'ok' : 'ng'].slice(-3);
+
+        // Update session metrics
+        if (isCorrect) {
+          activeSession.correctCount++;
+        } else {
+          if (!activeSession.missedIds.includes(q.id)) {
+            activeSession.missedIds.push(q.id);
+          }
+        }
+
+        // Update normal-lap progress per category (for 3-lap goal tracking)
+        if (!activeSession.isRetry) {
+          const prog = appState.categoryProgress[q.category];
+          if (prog && !prog.normalAnsweredIds.includes(q.id)) {
+            prog.normalAnsweredIds.push(q.id);
+          }
+        }
+
+        // Increment Today's Answered Count immediately (prevents double counting on resume)
+        incrementTodayCount(1);
+
+        // Advance pointer so if user interrupts now, next resume starts at next question
+        activeSession.index++;
+        if (activeSession.mode === 'single') {
+          persistSinglePauseState();
+        } else {
+          saveState();
+        }
+
+        // Show feedback & explanation
+        const expBox = document.getElementById('playExplanationBox');
+        expBox.classList.remove('hidden', 'is-ok', 'is-ng');
+        expBox.classList.add(isCorrect ? 'is-ok' : 'is-ng');
+
+        document.getElementById('playVerdictText').textContent = isCorrect ? '○ 正解！' : '× 不正解';
+        document.getElementById('playVerdictText').style.color = isCorrect ? '#34d399' : '#fb7185';
+        document.getElementById('playCorrectChoiceText').textContent = `正解: ${q.answer}`;
+        document.getElementById('playExplanationText').textContent = q.explanation || '解説はありません。';
+
+        const isLast = activeSession.index >= activeSession.queue.length;
+        document.getElementById('playNextBtn').textContent = isLast ? '結果画面へ →' : '次の問題へ →';
+        document.getElementById('playProgressBar').style.width = `${Math.round((activeSession.index / activeSession.queue.length) * 100)}%`;
+        document.getElementById('playSessionMissedCount').textContent = activeSession.missedIds.length;
+        document.getElementById('playSessionTodayCount').textContent = appState.todayCount;
+      }
+
+      function completeActiveSession() {
+        if (!activeSession) return;
+        const finished = { ...activeSession };
+
+        // Clear pause state and increment completed laps if normal round finished
+        if (finished.mode === 'single') {
+          const prog = appState.categoryProgress[finished.categoryName];
+          if (prog) {
+            prog.paused = null;
+            if (!finished.isRetry) {
+              prog.completedLaps = (prog.completedLaps || 0) + 1;
+              prog.normalAnsweredIds = [];
+            }
+          }
+        } else if (finished.mode === 'mix' && !finished.isRetry) {
+          finished.categoryNames.forEach(catName => {
+            const g = genres.find(item => item.name === catName);
+            const prog = appState.categoryProgress[catName];
+            if (g && prog && prog.normalAnsweredIds.length >= g.questions.length) {
+              prog.completedLaps = (prog.completedLaps || 0) + 1;
+              prog.normalAnsweredIds = [];
+            }
+          });
+        }
+        saveState();
+
+        // Render Screen 4: Auto Result
+        const total = finished.queue.length;
+        const correct = finished.correctCount;
+        const missedCount = finished.missedIds.length;
+        const pct = total > 0 ? Math.round((correct / total) * 100) : 100;
+
+        document.getElementById('resTotalNum').textContent = total;
+        document.getElementById('resCorrectNum').textContent = correct;
+        document.getElementById('resAccuracyPct').textContent = `${pct}%`;
+
+        const clearBanner = document.getElementById('resultClearBanner');
+        const wrongBanner = document.getElementById('resultWrongBanner');
+        const missedCard = document.getElementById('resMissedCard');
+        const actionsWrong = document.getElementById('resActionsWithWrong');
+        const actionsClear = document.getElementById('resActionsAllClear');
+
+        if (missedCount === 0) {
+          clearBanner.classList.remove('hidden');
+          wrongBanner.classList.add('hidden');
+          missedCard.classList.add('hidden');
+          actionsWrong.classList.add('hidden');
+          actionsClear.classList.remove('hidden');
+          document.getElementById('resultClearSub').textContent = `${finished.categoryName} を全問正解でクリアしました！`;
+        } else {
+          clearBanner.classList.add('hidden');
+          wrongBanner.classList.remove('hidden');
+          missedCard.classList.remove('hidden');
+          actionsWrong.classList.remove('hidden');
+          actionsClear.classList.add('hidden');
+          document.getElementById('resultWrongSub').textContent = `${missedCount}問間違えました。全問正解になるまで再周回できます。`;
+          document.getElementById('resRetryWrongBtn').textContent = `間違えた問題を再周回 (${missedCount}問)`;
+
+          const missedItemsEl = document.getElementById('resMissedItems');
+          missedItemsEl.innerHTML = '';
+          finished.missedIds.forEach(mId => {
+            const mq = questionById.get(mId);
+            if (!mq) return;
+            const row = document.createElement('div');
+            row.className = 'missed-item';
+            row.innerHTML = `
+              <div class="missed-item-head">
+                <span>#${mq.id} ${escapeHtml(mq.category)}</span>
+                <span>正解: ${mq.answer}</span>
+              </div>
+              <div class="missed-item-q">${escapeHtml(mq.question)}</div>
+            `;
+            missedItemsEl.appendChild(row);
+          });
+        }
+
+        // Keep reference for retry button
+        window.__lastFinishedSession = finished;
+        showScreen('result');
+      }
+
+      // Render Settings & 7-Day Log Modal
+      function openSettingsModal() {
+        syncDailyRollover();
+        const grid = document.getElementById('recentLogsGrid');
+        grid.innerHTML = '';
+
+        for (let offset = 6; offset >= 0; offset--) {
+          const d = new Date();
+          d.setDate(d.getDate() - offset);
+          const key = getLocalDateStr(d);
+          const count = offset === 0 ? appState.todayCount : (appState.history[key] || 0);
+          const label = `${d.getMonth() + 1}/${d.getDate()}`;
+
+          const cell = document.createElement('div');
+          cell.innerHTML = `
+            <div style="font-size:10px; color:var(--text-sub);">${label}</div>
+            <div style="font-size:14px; font-weight:900; color:${count > 0 ? '#34d399' : 'var(--text-muted)'}; margin-top:2px;">${count}</div>
+          `;
+          grid.appendChild(cell);
+        }
+
+        document.getElementById('settingsModal').classList.remove('hidden');
+      }
+
+      function handleJsonFileUpload(file) {
+        if (!file) return;
+        const reader = new FileReader();
+        reader.onload = (e) => {
+          try {
+            const parsed = JSON.parse(e.target.result);
+            if (applyQuestionsData(parsed, file.name)) {
+              document.getElementById('fallbackUploadBar').classList.add('hidden');
+              document.getElementById('settingsModal').classList.add('hidden');
+              showToast(`${file.name} を読み込みました`);
+            }
+          } catch (err) {
+            showToast('JSONファイルの解析に失敗しました');
+          }
+        };
+        reader.readAsText(file);
+      }
+
+      function escapeHtml(str) {
+        return String(str)
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;')
+          .replace(/'/g, '&#39;');
+      }
+
+      function renderAll() {
+        if (currentScreen === 'top') renderTopScreen();
+        else if (currentScreen === 'genres') renderGenreScreen();
+      }
+
+      // Event Bindings
+      function bindEvents() {
+        document.getElementById('examDateInput').addEventListener('change', (e) => {
+          if (e.target.value) {
+            appState.examDate = e.target.value;
+            saveState();
+            renderTopScreen();
+            showToast('試験日を更新しました');
+          }
+        });
+
+        document.getElementById('targetLapsSelect').addEventListener('change', (e) => {
+          appState.targetLaps = Number(e.target.value) || 3;
+          saveState();
+          renderTopScreen();
+          showToast(`目標周回数を${appState.targetLaps}周に変更しました`);
+        });
+
+        document.getElementById('goGenreSelectBtn').addEventListener('click', () => showScreen('genres'));
+        document.getElementById('backToTopBtn').addEventListener('click', () => showScreen('top'));
+
+        document.getElementById('topQuickResumeBtn').addEventListener('click', () => {
+          const cat = document.getElementById('topPausedBanner').dataset.category;
+          if (cat) resumePausedSingleSession(cat);
+        });
+
+        document.getElementById('lvFilterBar').addEventListener('click', (e) => {
+          const btn = e.target.closest('.lv-chip');
+          if (!btn) return;
+          const lv = btn.dataset.lv;
+          if (lv === 'all') {
+            selectedLevels.clear();
+          } else {
+            if (selectedLevels.has(lv)) {
+              selectedLevels.delete(lv);
+            } else {
+              selectedLevels.add(lv);
+            }
+            // If all 4 levels are selected, normalize back to "すべて"
+            if (selectedLevels.size === 4) {
+              selectedLevels.clear();
+            }
+          }
+          renderGenreScreen();
+        });
+
+        document.getElementById('selectVisibleAllBtn').addEventListener('click', () => {
+          genres
+            .filter(g => selectedLevels.size === 0 || selectedLevels.has(getGenreLvInfo(g).lv))
+            .forEach(g => checkedCategories.add(g.name));
+          renderGenreScreen();
+        });
+
+        document.getElementById('clearSelectionBtn').addEventListener('click', () => {
+          checkedCategories.clear();
+          renderGenreScreen();
+        });
+
+        document.getElementById('startSelectedMixBtn').addEventListener('click', () => {
+          if (checkedCategories.size === 0) return;
+          startMultiGenreMixSession(Array.from(checkedCategories));
+        });
+
+        document.getElementById('discardPausedSelectedBtn').addEventListener('click', () => {
+          checkedCategories.forEach(name => {
+            if (appState.categoryProgress[name]) {
+              appState.categoryProgress[name].paused = null;
+            }
+          });
+          saveState();
+          renderGenreScreen();
+          showToast('選択ジャンルの中断データを破棄しました');
+        });
+
+        // Resume Modal Actions
+        document.getElementById('closeResumeModalBtn').addEventListener('click', () => {
+          document.getElementById('resumeModal').classList.add('hidden');
+        });
+        document.getElementById('resumeContinueBtn').addEventListener('click', () => {
+          document.getElementById('resumeModal').classList.add('hidden');
+          if (pendingResumeCategory) resumePausedSingleSession(pendingResumeCategory);
+        });
+        document.getElementById('resumeRestartBtn').addEventListener('click', () => {
+          document.getElementById('resumeModal').classList.add('hidden');
+          if (pendingResumeCategory) startSingleGenreSession(pendingResumeCategory);
+        });
+
+        // Play Screen Actions
+        document.getElementById('interruptAndExitBtn').addEventListener('click', () => {
+          if (activeSession && activeSession.mode === 'single') {
+            persistSinglePauseState();
+            showToast('進捗を保存して中断しました');
+          }
+          activeSession = null;
+          showScreen('genres');
+        });
+
+        document.getElementById('playNextBtn').addEventListener('click', () => {
+          renderCurrentQuestion();
+        });
+
+        // Result Screen Actions
+        document.getElementById('resBackListWrongBtn').addEventListener('click', () => showScreen('genres'));
+        document.getElementById('resBackListClearBtn').addEventListener('click', () => showScreen('genres'));
+        document.getElementById('resRetryWrongBtn').addEventListener('click', () => {
+          if (window.__lastFinishedSession) {
+            startRetryMissedSession(window.__lastFinishedSession);
+          }
+        });
+
+        // Settings & Backup Modal
+        document.getElementById('openSettingsBtn').addEventListener('click', openSettingsModal);
+        document.getElementById('topOpenHistoryBtn').addEventListener('click', openSettingsModal);
+        document.getElementById('closeSettingsModalBtn').addEventListener('click', () => {
+          document.getElementById('settingsModal').classList.add('hidden');
+        });
+
+        document.getElementById('directJsonUploadInput').addEventListener('change', (e) => {
+          handleJsonFileUpload(e.target.files[0]);
+        });
+        document.getElementById('modalJsonUploadInput').addEventListener('change', (e) => {
+          handleJsonFileUpload(e.target.files[0]);
+        });
+
+        document.getElementById('exportProgressBtn').addEventListener('click', () => {
+          const blob = new Blob([JSON.stringify(appState, null, 2)], { type: 'application/json' });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = `g_kentei_progress_${getLocalDateStr()}.json`;
+          a.click();
+          URL.revokeObjectURL(url);
+          showToast('学習進捗をエクスポートしました');
+        });
+
+        document.getElementById('importProgressInput').addEventListener('change', (e) => {
+          const file = e.target.files[0];
+          if (!file) return;
+          const reader = new FileReader();
+          reader.onload = (ev) => {
+            try {
+              const imported = JSON.parse(ev.target.result);
+              appState = {
+                ...appState,
+                ...imported,
+                history: imported.history || {},
+                questionHistory: imported.questionHistory || {},
+                categoryProgress: imported.categoryProgress || {}
+              };
+              saveState();
+              renderAll();
+              document.getElementById('settingsModal').classList.add('hidden');
+              showToast('進捗データを復元しました');
+            } catch (err) {
+              showToast('進捗データの読み込みに失敗しました');
+            }
+          };
+          reader.readAsText(file);
+        });
+
+        document.getElementById('resetProgressBtn').addEventListener('click', () => {
+          localStorage.removeItem(STORAGE_KEY);
+          appState = {
+            examDate: DEFAULT_EXAM_DATE,
+            targetLaps: 3,
+            lastDate: getLocalDateStr(),
+            todayCount: 0,
+            history: {},
+            questionHistory: {},
+            categoryProgress: {}
+          };
+          genres.forEach(g => {
+            appState.categoryProgress[g.name] = { completedLaps: 0, normalAnsweredIds: [], paused: null };
+          });
+          saveState();
+          renderAll();
+          document.getElementById('settingsModal').classList.add('hidden');
+          showToast('学習データをリセットしました');
+        });
+      }
+
+      // Bootstrap
+      loadState();
+      bindEvents();
+      initQuestionBank();
+      showScreen('top');
     })();
   </script>
 </body>
