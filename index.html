@@ -333,7 +333,7 @@
     <section id="tab-genres">
       <div class="card">
         <div style="font-size:0.92rem;font-weight:700;">ジャンルを選択</div>
-        <div style="font-size:0.78rem;color:var(--muted);">タップすると問題一覧へ進みます（各約35〜61問）</div>
+        <div style="font-size:0.78rem;color:var(--muted);">タップするとそのまま演習を開始します（各約35〜61問）</div>
       </div>
       <div class="genre-grid" id="genreList"></div>
     </section>
@@ -567,7 +567,10 @@
         btn.addEventListener("click", () => {
           selectedCategory = btn.dataset.cat;
           document.getElementById("levelSelect").value = "ALL";
-          switchTab("list");
+          computeFilteredList();
+          currentIdx = 0;
+          switchTab("quiz");
+          renderQuestion();
         });
       });
     }
